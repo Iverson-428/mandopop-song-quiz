@@ -203,6 +203,49 @@ async function getLyrics(title, artist) {
   return ok;
 }
 
+// ---------------------------------------------------------------- 搶答接歌：聽歌詞自動判定
+// 手機用瀏覽器的語音辨識把唱的內容轉成文字，這裡跟答案比對。用拼音比，同音字（你/妳、在/再）也算對；
+// 捲舌、後鼻音不分（zh/z、ing/in），英文單字整個當一個。
+let toPinyin = null;
+try { toPinyin = require('pinyin-pro').pinyin; } catch { /* 沒裝 pinyin-pro 就逐字比 */ }
+function singTokens(text) {
+  const out = [];
+  for (const m of String(text).toLowerCase().matchAll(/[\u4e00-\u9fff]+|[a-z0-9]+/g)) {
+    if (!/[\u4e00-\u9fff]/.test(m[0])) { out.push(m[0]); continue; }
+    const cn = toCN(m[0]).replace(/妳/g, '你'); // 先轉簡體；「妳」pinyin-pro 會讀成 nai，改成「你」
+    const syl = toPinyin ? toPinyin(cn, { toneType: 'none', type: 'array' }) : [...cn];
+    for (const s of syl) out.push(s.replace(/^([zcs])h/, '$1').replace(/ng$/, 'n'));
+  }
+  return out;
+}
+const lcs = (a, b) => {
+  const dp = new Array(b.length + 1).fill(0);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = 0;
+    for (let j = 1; j <= b.length; j++) { const t = dp[j]; dp[j] = a[i - 1] === b[j - 1] ? prev + 1 : Math.max(dp[j], dp[j - 1]); prev = t; }
+  }
+  return dp[b.length];
+};
+// 唱對了幾成：答案的音節有幾成依序出現在聽到的內容裡。只在跟答案差不多長的一段裡找，
+// 不然唱了一大串別的歌詞也可能湊到同樣的字。
+// 答案的後半段也要唱到一半以上才算數：像〈傳奇〉「想你時 你在天邊 → 想你時 你在腦海」，只唱題目那句就會對到七成
+function singScore(heard, answer) {
+  const a = singTokens(answer), h = singTokens(heard);
+  if (!a.length || !h.length) return 0;
+  const tail = a.slice(Math.floor(a.length * 0.6));
+  const win = Math.ceil(a.length * 1.6) + 2;
+  let best = 0, tailBest = 0;
+  for (let s = 0; s === 0 || s + win <= h.length; s++) {
+    const w = h.slice(s, s + win);
+    best = Math.max(best, lcs(a, w)); tailBest = Math.max(tailBest, lcs(tail, w));
+  }
+  const score = best / a.length;
+  return tailBest / tail.length >= 0.5 ? score : Math.min(score, SING_OK - 0.01); // 後半段沒唱到：最多算「不確定」
+}
+const SING_OK = 0.7;     // 對到七成以上 → 自動判唱對
+const SING_BAD = 0.45;   // 唱完了、聽到的字夠多，卻對不到四成五 → 自動判唱錯
+const SING_COVER = 0.6;  // 「聽到的字夠多」：至少答案的六成長度；太少代表沒聽清楚，交給主持人
+
 // 看歌詞猜歌：挑一段不含歌名的歌詞（兩句比較好猜）
 function pickLyric(lines, title) {
   const k = norm(clean(title));
@@ -380,7 +423,7 @@ async function makeQuestion(room) {
       const { s } = src;
       return { mode, prompt: src.prompt, audio: s.u, options: [], answer: -1, revealAudio: s.u,
         reveal: { title: clean(s.t), artist: s.artist, art: s.a, year: s.y, line: src.right },
-        buzz: { current: null, wrong: [], winner: null, peek: false, remain: 0 } };
+        buzz: { current: null, wrong: [], winner: null, peek: false, remain: 0, heard: '', score: 0, unsure: false, last: null, auto: false } };
     }
     console.log('歌詞庫查不到可用的歌，這題改出聽歌猜歌名');
     mode = 'title';
@@ -509,7 +552,9 @@ function view(room, pid) {
     if (q.buzz) {
       const nm = id => (room.players.get(id) || {}).name || '';
       v.q.buzz = { current: q.buzz.current, currentName: nm(q.buzz.current), wrong: q.buzz.wrong, wrongNames: q.buzz.wrong.map(nm),
-        peek: q.buzz.peek, line: q.buzz.peek ? q.reveal.line : null, remain: q.buzz.remain, winnerName: showAns ? nm(q.buzz.winner) : '' };
+        peek: q.buzz.peek, line: q.buzz.peek ? q.reveal.line : null, remain: q.buzz.remain, winnerName: showAns ? nm(q.buzz.winner) : '',
+        heard: q.buzz.heard, score: Math.round(q.buzz.score * 100), unsure: q.buzz.unsure, auto: showAns && q.buzz.auto,
+        last: q.buzz.last ? { id: q.buzz.last.id, name: nm(q.buzz.last.id), heard: q.buzz.last.heard, auto: q.buzz.last.auto } : null };
     }
     if (showAns) { v.q.answer = q.answer; v.q.reveal = q.reveal; v.q.revealAudio = q.revealAudio; }
   }
@@ -615,6 +660,7 @@ const api = {
     if (q.buzz.wrong.includes(p.id)) throw [400, '這題你已經唱錯了'];
     if (q.buzz.current) return { taken: q.buzz.current !== p.id };
     q.buzz.current = p.id; q.buzz.remain = Math.max(3000, q.endsAt - Date.now());
+    q.buzz.heard = ''; q.buzz.score = 0; q.buzz.unsure = false;
     p.choice = 0; p.answeredAt = Date.now();
     clearTimeout(room.timer);
     broadcast(room); return {};
@@ -628,15 +674,40 @@ const api = {
   async judge(b, room) {
     hostOnly(room, b);
     const q = room.q; if (room.phase !== 'playing' || !q || !q.buzz || !q.buzz.current) return {};
-    const id = q.buzz.current;
-    if (b.ok) { q.buzz.winner = id; endRound(room); return {}; }
-    q.buzz.wrong.push(id); q.buzz.current = null;
-    const active = [...room.players.values()].filter(x => x.connected && !x.screen);
-    if (q.buzz.peek || active.every(x => q.buzz.wrong.includes(x.id))) { endRound(room); return {}; }
-    // 唱錯：這個人這題不能再搶，其他人繼續搶，計時從剛才暫停的地方接著算
-    q.endsAt = Date.now() + q.buzz.remain;
-    room.timer = setTimeout(() => endRound(room), q.buzz.remain + 300);
-    broadcast(room); return {};
+    if (b.ok) { q.buzz.winner = q.buzz.current; q.buzz.auto = false; endRound(room); return {}; }
+    buzzWrong(room, false); return {};
+  },
+  // 搶到的人的手機傳來語音辨識的文字（唱的過程中會一直傳，done 代表唱完了）
+  async sing(b, room) {
+    const q = room.q, bz = q && q.buzz;
+    if (room.phase !== 'playing' || !bz || bz.current !== b.pid) return {};
+    const text = String(b.text || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+    bz.heard = text; bz.score = singScore(text, q.reveal.line);
+    if (bz.score >= SING_OK) { bz.winner = b.pid; bz.auto = true; endRound(room); return { result: 'ok' }; }
+    if (b.done) {
+      const enough = singTokens(text).length >= singTokens(q.reveal.line).length * SING_COVER;
+      if (enough && bz.score < SING_BAD) { buzzWrong(room, true); return { result: 'wrong' }; }
+      bz.unsure = true; // 沒聽清楚、或對了一半：交給主持人判定
+    }
+    broadcast(room); return { result: b.done ? 'unsure' : '' };
+  },
+  // 主持人改判：剛剛被判唱錯的人其實唱對了（自動判定聽錯時用）
+  async overrule(b, room) {
+    hostOnly(room, b);
+    const q = room.q, bz = q && q.buzz;
+    if (!bz || !bz.last || bz.winner) return {};
+    const id = bz.last.id, p = room.players.get(id);
+    if (!p) return {};
+    if (room.phase === 'playing') {
+      bz.wrong = bz.wrong.filter(x => x !== id); bz.current = null; bz.winner = id; bz.auto = false;
+      endRound(room); return {};
+    }
+    if (room.phase === 'reveal') {
+      bz.winner = id; bz.auto = false;
+      p.correct = true; p.streak++; p.gain = 1000 + (p.streak >= 3 ? 100 : 0); p.score += p.gain;
+      broadcast(room);
+    }
+    return {};
   },
   async next(b, room) {
     hostOnly(room, b);
@@ -679,6 +750,17 @@ function allAnswered(room) {
   if (!room.q || room.q.buzz) return false;
   const active = [...room.players.values()].filter(x => x.connected && !x.screen);
   return active.length > 0 && active.every(x => x.choice !== null);
+}
+// 唱錯：這個人這題不能再搶，其他人繼續搶，計時從剛才暫停的地方接著算
+function buzzWrong(room, auto) {
+  const q = room.q, bz = q.buzz, id = bz.current;
+  bz.wrong.push(id); bz.current = null;
+  bz.last = { id, heard: bz.heard, auto }; bz.heard = ''; bz.score = 0; bz.unsure = false;
+  const active = [...room.players.values()].filter(x => x.connected && !x.screen);
+  if (bz.peek || active.every(x => bz.wrong.includes(x.id))) return endRound(room);
+  q.endsAt = Date.now() + bz.remain;
+  room.timer = setTimeout(() => endRound(room), bz.remain + 300);
+  broadcast(room);
 }
 function hostOnly(room, b) { if (room.hostId !== b.pid) throw [403, '只有主持人可以操作']; }
 

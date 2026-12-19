@@ -250,7 +250,7 @@ function optHtml(o, i, cls = '', who) {
 function renderScreen() {
   if (S.phase === 'lobby') return renderLobby();
   const q = S.q, total = S.settings.rounds;
-  const key = S.phase + '|' + S.round;
+  const key = S.phase + '|' + S.round + (S.phase === 'reveal' && q && q.buzz ? '|' + q.buzz.winnerName : '');
   const top = `<div class="topbar">
       <div class="pill">第 ${S.round} / ${total} 題 · ${esc(MODE_DESC[q.mode][0])}</div>
       <div class="pill">房號 <span class="code-s">${esc(S.code)}</span> · <span id="olc">${online().length}</span> 人</div>
@@ -315,7 +315,8 @@ function renderScreen() {
             ${r.line ? `<div class="line">下一句：「${esc(r.line)}」</div>` : ''}
             <div class="t">${esc(r.title)}</div>
             <div class="a">${esc(r.artist)}</div>
-            <div class="muted" style="margin-top:8px">${q.buzz ? (q.buzz.winnerName ? `🎤 ${esc(q.buzz.winnerName)} 唱對了！+1000` : '沒有人接到 😱') : correct ? `${correct} 人答對` : '沒有人答對 😱'}</div>
+            <div class="muted" style="margin-top:8px">${q.buzz ? (q.buzz.winnerName ? `🎤 ${esc(q.buzz.winnerName)} 唱對了！+1000${q.buzz.auto ? '（手機自動判定）' : ''}`
+              : '沒有人接到 😱' + (q.buzz.last ? `<div class="bzlast" style="justify-content:flex-start;margin-top:8px"><span>${esc(q.buzz.last.name)} 剛剛唱${q.buzz.last.heard ? `「${esc(q.buzz.last.heard)}」` : ''}</span><button class="btn ghost sm" id="overrule">↩ 改判唱對</button></div>` : '')) : correct ? `${correct} 人答對` : '沒有人答對 😱'}</div>
           </div>
         </div>
         <div class="board">${rankList(S.players.slice(0, 5), true)}</div>
@@ -330,6 +331,7 @@ function renderScreen() {
     </div>`;
     $('next').onclick = e => busy(e.currentTarget, '載入中…', () => post('next')).catch(() => {});
     $('stop').onclick = stopGame;
+    if ($('overrule')) $('overrule').onclick = e => busy(e.currentTarget, '…', () => post('overrule')).catch(() => {});
     tick();
     return;
   }
@@ -358,12 +360,14 @@ let tickTimer = null;
 // 搶答接歌：大螢幕下半部（誰搶到、主持人判定）
 function renderBuzz(bz) {
   const box = $('bz');
-  const k = [bz.current, bz.wrong.join(), bz.peek].join('|');
+  const k = [bz.current, bz.wrong.join(), bz.peek, bz.heard, bz.unsure, bz.last && bz.last.id].join('|');
   if (box.dataset.k === k) return;
   box.dataset.k = k;
   const wrong = bz.wrongNames.length ? `<div class="muted">唱錯了：${bz.wrongNames.map(esc).join('、')}</div>` : '';
   if (bz.current) {
-    box.innerHTML = `<div class="bzwho">🎤 ${esc(bz.currentName)} 搶到了！請唱出下一句</div>
+    box.innerHTML = `<div class="bzwho">🎤 ${esc(bz.currentName)} 搶到了！對著手機唱出下一句</div>
+      ${bz.heard ? `<div class="bzheard">聽到：「${esc(bz.heard)}」</div>` : bz.unsure ? '' : '<div class="bzheard muted">🎙 正在聽…</div>'}
+      ${bz.unsure ? `<div class="bzunsure">${bz.heard ? '聽不太出來' : '手機沒聽到'}，請主持人判定</div>` : ''}
       ${bz.peek ? `<div class="bzline">答案：「${esc(bz.line)}」</div>` : ''}
       <div class="bzbtns"><button class="btn ok" id="jok">✓ 唱對了</button><button class="btn bad" id="jno">✗ 唱錯了</button>
       ${bz.peek ? '' : '<button class="btn ghost sm" id="peek">不確定？先看答案</button>'}</div>${wrong}`;
@@ -371,7 +375,10 @@ function renderBuzz(bz) {
     $('jno').onclick = e => busy(e.currentTarget, '…', () => post('judge', { ok: false })).catch(() => {});
     if ($('peek')) $('peek').onclick = () => post('peek').catch(() => {});
   } else {
-    box.innerHTML = `<div class="bzwait">🔔 按手機上的「搶答」，搶到的人大聲唱出下一句！</div>${wrong}`;
+    const last = bz.last && bz.wrong.includes(bz.last.id) ? bz.last : null;
+    box.innerHTML = `<div class="bzwait">🔔 按手機上的「搶答」，搶到的人對著手機唱出下一句！</div>
+      ${last ? `<div class="bzlast"><span>✗ ${esc(last.name)} 唱錯了${last.auto ? `（自動判定${last.heard ? `，聽到「${esc(last.heard)}」` : ''}）` : ''}</span><button class="btn ghost sm" id="overrule">其實唱對了</button></div>` : ''}${wrong}`;
+    if ($('overrule')) $('overrule').onclick = e => busy(e.currentTarget, '…', () => post('overrule')).catch(() => {});
   }
   $('ans').innerHTML = '';
 }
@@ -530,12 +537,92 @@ function updateLobby() {
 }
 
 // ================================================================ 手機
+// ---------------------------------------------------------------- 搶答接歌：手機聽歌詞
+// 用瀏覽器內建的語音辨識（Chrome、Safari 有；LINE 內建瀏覽器多半沒有）把唱的內容轉成文字，傳給伺服器比對
+const SpeechRec = () => window.SpeechRecognition || window.webkitSpeechRecognition;
+let listen = null;
+const LISTEN_MAX = 15000; // 最多聽 15 秒
+const listenText = () => listen ? (listen.finals + listen.part).replace(/\s+/g, ' ').trim() : '';
+function startListen() {
+  const Rec = SpeechRec();
+  stopListen();
+  if (!Rec) return false;
+  const L = listen = { finals: '', part: '', pending: true, ending: false, stopped: false, sent: 0, rec: null, began: Date.now(), heardAt: 0 };
+  const show = () => { const el = $('heard'); if (el) el.textContent = listenText() || (L.stopped ? '' : '正在聽…'); };
+  const send = done => { if (!L.pending && listen === L) post('sing', { text: listenText(), done }, true).catch(() => {}); };
+  const done = () => { // 聽完了：把最後的結果送出去（伺服器判對、判錯或交給主持人）
+    if (L.stopped) return;
+    L.stopped = true; clearTimeout(L.timer); clearInterval(L.quiet);
+    try { L.rec && L.rec.abort(); } catch {}
+    send(true);
+    if (listen === L) { viewKey = ''; render(); }
+  };
+  L.finish = () => { // 按「唱完了」或時間到：先讓辨識把最後一段吐出來
+    if (L.stopped || L.ending) return;
+    L.ending = true;
+    try { L.rec.stop(); } catch { done(); }
+    setTimeout(done, 1500);
+  };
+  L.go = () => { // 確定搶到了才開始傳
+    L.pending = false;
+    if (L.stopped) send(true); else if (listenText()) send(false);
+  };
+  const run = () => {
+    if (L.stopped) return;
+    const rec = L.rec = new Rec();
+    rec.lang = 'zh-TW'; rec.interimResults = true; rec.continuous = false; rec.maxAlternatives = 1;
+    rec.onresult = e => {
+      L.part = [...e.results].map(x => x[0].transcript).join('');
+      L.heardAt = Date.now();
+      show();
+      if (Date.now() - L.sent > 500) { L.sent = Date.now(); send(false); }
+    };
+    rec.onerror = e => {
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed' || e.error === 'audio-capture') {
+        toast('麥克風沒有開，改由主持人判定'); L.ending = true;
+      }
+    };
+    // 一段話停頓就會結束，時間還沒到就接著聽（唱歌常常會停頓）
+    rec.onend = () => {
+      if (L.part) { L.finals += L.part + ' '; L.part = ''; }
+      if (L.stopped) return;
+      if (L.ending) return done();
+      try { run(); } catch { done(); }
+    };
+    try { rec.start(); } catch { done(); }
+  };
+  L.timer = setTimeout(() => L.finish(), LISTEN_MAX);
+  // 唱完停下來 3.5 秒就自動結束；一直都沒聽到聲音的話 10 秒後交給主持人
+  L.quiet = setInterval(() => {
+    const now = Date.now();
+    if (L.heardAt ? now - L.heardAt > 3500 : now - L.began > 10000) L.finish();
+  }, 500);
+  run();
+  return true;
+}
+function stopListen() {
+  if (!listen) return;
+  const L = listen; listen = null;
+  L.stopped = true; clearTimeout(L.timer); clearInterval(L.quiet);
+  try { L.rec && L.rec.abort(); } catch {}
+}
+
+// 搶到的人的手機畫面
+function singView(bz) {
+  const box = on => `<div class="heardbox"><span class="micdot${on ? ' on' : ''}"></span><span id="heard">${esc(listenText() || (on ? '正在聽…' : ''))}</span></div>`;
+  if (bz.unsure) return `<div class="bigicon">🎤</div><h2 style="margin:0">等主持人判定</h2><div class="muted">${listenText() ? '聽不太出來' : '手機沒聽到'}，主持人會幫你判斷</div>${listenText() ? box(false) : ''}`;
+  if (listen && listen.stopped) return `<div class="bigicon">🎤</div><h2 style="margin:0">判定中…</h2>${box(false)}`;
+  if (listen) return `<div class="bigicon">🎤</div><h2 style="margin:0">你搶到了！</h2><div>對著手機大聲唱出下一句</div>${box(true)}<button class="btn" id="singdone">唱完了</button>`;
+  return '<div class="bigicon">🎤</div><h2 style="margin:0">你搶到了！</h2><div>大聲唱出下一句</div><div class="muted small">主持人會判定對不對</div>';
+}
+
 function renderPhone() {
   const me = S.players.find(p => p.id === S.you);
   if (!me) { toast('你已被移出房間'); return leave(); }
   const rank = S.players.indexOf(me) + 1;
   const q = S.q;
-  const key = [S.phase, S.round, q ? q.myChoice : '', q && q.buzz ? q.buzz.current + '|' + q.buzz.wrong.join() : '', me.score, me.name, S.phase === 'lobby' ? online().length + S.settings.modes.join() + S.settings.rounds : ''].join('|');
+  if (listen && !listen.pending && !(S.phase === 'playing' && q && q.buzz && q.buzz.current === S.you)) stopListen();
+  const key = [S.phase, S.round, q ? q.myChoice : '', q && q.buzz ? q.buzz.current + '|' + q.buzz.wrong.join() + '|' + q.buzz.unsure : '', me.score, me.name, S.phase === 'lobby' ? online().length + S.settings.modes.join() + S.settings.rounds : ''].join('|');
   if (key === viewKey) return;
   viewKey = key;
   const hdr = `<div class="hdr"><span>👤 ${esc(me.name)}</span><span class="sc">${me.score} 分${S.phase !== 'lobby' ? ` · 第 ${rank} 名` : ''}</span></div>`;
@@ -546,8 +633,19 @@ function renderPhone() {
       <h2 style="margin:0">已加入房間 ${esc(S.code)}</h2>
       <div class="muted">看大螢幕，等主持人開始比賽<br>目前 ${online().length} 人</div>
       <div class="muted small">玩法：${S.settings.modes.map(m => esc(MODE_DESC[m][0])).join('、')} · ${S.settings.rounds} 題</div>
+      ${!S.settings.modes.includes('buzz') ? ''
+        : !SpeechRec() ? '<div class="muted small">這個瀏覽器不能自動聽歌詞，搶答接歌搶到時改由主持人判定<br>（用 LINE 掃 QR Code 的話，請改用 Chrome 或 Safari 開）</div>'
+        : localStorage.getItem('micOK') ? '<div class="muted small">🎤 麥克風已開啟，搶答接歌會自動聽你唱的歌詞</div>'
+        : '<button class="btn gold" id="mic">🎤 先開麥克風（搶答接歌自動判定用）</button>'}
       <button class="btn ghost" id="lv" style="margin-top:20px">離開房間</button>
     </div></div>`;
+    if ($('mic')) $('mic').onclick = async () => {
+      try {
+        const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+        s.getTracks().forEach(t => t.stop());
+        localStorage.setItem('micOK', '1'); toast('麥克風已開啟'); viewKey = ''; render();
+      } catch { toast('麥克風被拒絕了，可以到瀏覽器的網站設定打開'); }
+    };
     $('lv').onclick = async () => { if (await ask('確定離開這個房間？', '離開')) { await post('leave', {}, true).catch(() => {}); leave(); } };
     return;
   }
@@ -556,7 +654,7 @@ function renderPhone() {
     const bz = q.buzz, mine = bz.current === S.you, out = bz.wrong.includes(S.you);
     $app.innerHTML = `<div class="phone">${hdr}
       <div class="pq"><div id="pcd" class="pcd"></div><div class="muted small">第 ${S.round}/${S.settings.rounds} 題 · 搶答接歌</div><div class="plyric">${esc(q.prompt)}……</div></div>
-      <div class="body">${mine ? '<div class="bigicon">🎤</div><h2 style="margin:0">你搶到了！</h2><div>大聲唱出下一句</div><div class="muted small">主持人會判定對不對</div>'
+      <div class="body">${mine ? singView(bz)
         : out ? '<div class="bigicon">😵</div><h2 style="margin:0">這題你唱錯了</h2><div class="muted">等其他人搶答</div>'
         : bz.current ? `<div class="bigicon">⏳</div><h2 style="margin:0">${esc(bz.currentName)} 搶到了</h2><div class="muted">等主持人判定，唱錯的話其他人可以再搶</div>`
         : '<button class="buzzbtn" id="buzzbtn" disabled>🔔<br>搶答！</button>'}</div>
@@ -565,8 +663,14 @@ function renderPhone() {
     if (bb) bb.onclick = () => {
       if (navigator.vibrate) navigator.vibrate(60);
       bb.disabled = true; bb.dataset.locked = 1;
-      post('buzz').then(res => { if (res && res.taken) toast('慢了一步，別人先搶到了'); }).catch(() => { viewKey = ''; render(); });
+      const hearing = startListen(); // 按下去就開始聽（要在點擊當下開麥克風，瀏覽器才肯）
+      post('buzz').then(res => {
+        if (res && res.taken) { stopListen(); toast('慢了一步，別人先搶到了'); return; }
+        if (hearing && listen) listen.go();
+        else post('sing', { text: '', done: true }, true).catch(() => {}); // 這支手機不能聽：交給主持人
+      }).catch(() => { stopListen(); viewKey = ''; render(); });
     };
+    if ($('singdone')) $('singdone').onclick = () => listen && listen.finish();
     tick();
     return;
   }

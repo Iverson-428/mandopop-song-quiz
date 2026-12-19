@@ -209,3 +209,12 @@ h1.logo { font-size: clamp(32px, 6vw, 64px); margin: 0 0 6px; letter-spacing: 2p
   background: radial-gradient(circle at 35% 30%, #ff8aa0, #e0284b 60%, #a3132f); box-shadow: 0 10px 0 #7a0e24, 0 16px 30px rgba(0,0,0,.4); cursor: pointer; }
 .buzzbtn:active:not(:disabled) { transform: translateY(6px); box-shadow: 0 4px 0 #7a0e24, 0 8px 16px rgba(0,0,0,.4); }
 .buzzbtn:disabled { filter: grayscale(.7) brightness(.7); }
+
+/* 搶答接歌：自動聽歌詞 */
+.bzheard { font-size: 26px; font-weight: 800; }
+.bzunsure { color: var(--gold); font-weight: 800; font-size: 20px; }
+.bzlast { display: flex; gap: 12px; align-items: center; justify-content: center; flex-wrap: wrap; font-weight: 700; }
+.heardbox { display: flex; gap: 10px; align-items: center; background: rgba(0,0,0,.28); border-radius: 14px; padding: 12px 16px; max-width: 92%; min-height: 24px; font-weight: 700; font-size: 18px; text-align: left; }
+.micdot { width: 12px; height: 12px; border-radius: 50%; background: #8a7a99; flex: none; }
+.micdot.on { background: #ff4d6d; animation: micblink 1s infinite; }
+@keyframes micblink { 50% { opacity: .25; } }
