@@ -286,43 +286,55 @@ function pickNext(lines, chorus = false, avoid = null) {
   return { prompt: (okLen(lines[i - 1]) ? lines[i - 1] + '\n' : '') + lines[i], right, wrong };
 }
 
-// 找一首查得到歌詞、而且挑得出好句子的歌（最多試 8 首）
-// 接下一句要大家都會唱，只用每位歌手最紅的前 TOP_NEXT 首（曲庫排序：精選經典歌在前，其次依 iTunes 熱門度）
-const TOP_NEXT = 10;
-const lyricBase = (av, mode) => {
-  if (mode !== 'next' && mode !== 'buzz') return av.hitPool; // 接下一句、搶答接歌只出最紅的歌
-  if (mode === 'buzz') {
-    // 搶答接歌要大家都會唱：只出 songs.js 的 top 超經典曲（勾的歌手太少、經典曲不到 5 首時，才補上各歌手最熱門的前 5 首）
-    const classic = av.hitPool.filter(h => h.classic);
-    if (classic.length >= 5) return classic;
-    const more = av.hitPool.filter(h => h.classic || h.rank < 5);
-    if (more.length >= 5) return more;
-  }
-  const top = av.hitPool.filter(h => h.rank < TOP_NEXT);
-  return top.length >= 8 ? top : av.hitPool;
-};
-async function lyricSource(room, av, mode) {
-  const base = lyricBase(av, mode);
-  const key = h => h.artist + '|' + h.t;
-  const maybe = h => lyricCache.get(key(h)) !== null; // 查過確定沒歌詞的跳過
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let pool = base.filter(h => maybe(h) && !room.used.has(h.u));
-    if (!pool.length || attempt === 1) { // 全部出過一輪（或剩下的歌都挑不出句子）才重來，剛出過的那首不要馬上又出
-      base.forEach(h => room.used.delete(h.u));
-      pool = base.filter(h => maybe(h) && h.u !== room.lastLyric);
-      if (!pool.length) pool = base.filter(maybe);
+// 接下一句、搶答接歌要大家都會唱：照「經典程度」分層，上一層的歌都出過了才往下一層
+//   1. 超經典（songs.js 的 top）→ 2. 精選主打（songs.js 的 songs）→ 3. 各歌手 iTunes 最熱門前 10 首 → 前 20 首 → 前 30 首 → 其他
+// 同一個房間連玩好幾局會一路往下出；整個曲庫都出完了才從超經典重新開始
+const TIERS = [h => h.classic, h => h.curated, h => h.rank < 10, h => h.rank < 20, h => h.rank < 30, () => true];
+const TIER_NAMES = ['超經典', '精選主打', '熱門前 10', '熱門前 20', '熱門前 30', '其他'];
+const lyricKey = h => h.artist + '|' + h.t;
+const noLine = new Set(); // 有歌詞、但挑不出好句子的歌（不用每次都再試）
+const lyricOk = h => lyricCache.get(lyricKey(h)) !== null && !noLine.has(lyricKey(h));
+function tierPool(room, av) {
+  for (let pass = 0; pass < 2; pass++) {
+    for (let t = 0; t < TIERS.length; t++) {
+      const pool = av.hitPool.filter(h => TIERS[t](h) && lyricOk(h) && !room.used.has(h.u));
+      if (pool.length) return { pool, tier: t };
     }
-    // 隨機挑 8 首來試；這 8 首裡已經查到歌詞的先試，出題比較快（不能整個曲庫都偏向查過的歌，不然新房間會一直出同幾首）
-    const tries = shuffle([...pool]).slice(0, 8).sort((a, b) => (lyricCache.get(key(b)) ? 1 : 0) - (lyricCache.get(key(a)) ? 1 : 0));
-    for (const s of tries) {
+    av.hitPool.forEach(h => room.used.delete(h.u)); // 全部出過了：從頭再來
+  }
+  return { pool: [], tier: 0 };
+}
+// 隨機挑 8 首來試；這 8 首裡已經查到歌詞的先試，出題比較快（不能整個曲庫都偏向查過的歌，不然新房間會一直出同幾首）
+const tryOrder = pool => shuffle([...pool]).slice(0, 8).sort((a, b) => (lyricCache.get(lyricKey(b)) ? 1 : 0) - (lyricCache.get(lyricKey(a)) ? 1 : 0));
+
+async function lyricSource(room, av, mode) {
+  if (mode === 'lyrics') { // 看歌詞猜歌：所有熱門歌隨機出，全部出過一輪才重來
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let pool = av.hitPool.filter(h => lyricOk(h) && !room.used.has(h.u));
+      if (!pool.length || attempt === 1) {
+        av.hitPool.forEach(h => room.used.delete(h.u));
+        pool = av.hitPool.filter(h => lyricOk(h) && h.u !== room.lastLyric);
+      }
+      for (const s of tryOrder(pool)) {
+        const lines = await getLyrics(s.t, s.artist);
+        const got = lines && pickLyric(lines, s.t);
+        if (got) { room.used.add(s.u); room.lastLyric = s.u; return { s, ...got }; }
+      }
+    }
+    return null;
+  }
+  // 接下一句、搶答接歌：從目前這一層挑；挑不到（沒歌詞、挑不出句子）會被排除，下一輪自然往下一層找
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const { pool, tier } = tierPool(room, av);
+    if (!pool.length) return null;
+    for (const s of tryOrder(pool)) {
       const lines = await getLyrics(s.t, s.artist);
       if (!lines) continue;
-      const got = mode === 'lyrics' ? pickLyric(lines, s.t) : pickNext(lines, mode === 'buzz', room.usedLines);
-      if (got) {
-        room.used.add(s.u); room.lastLyric = s.u;
-        if (got.right) room.usedLines.add(norm(got.right));
-        return { s, ...got };
-      }
+      const got = pickNext(lines, true, room.usedLines); // 都優先挑副歌
+      if (!got) { noLine.add(lyricKey(s)); continue; }
+      room.used.add(s.u); room.lastLyric = s.u;
+      room.usedLines.add(norm(got.right));
+      return { s, tier, ...got };
     }
   }
   return null;
@@ -334,7 +346,8 @@ function prewarm(room) {
   if (!lm.length) return;
   const m = pick(lm);
   const av = availability(room);
-  const todo = shuffle(lyricBase(av, m).filter(h => !room.used.has(h.u) && !lyricCache.has(h.artist + '|' + h.t))).slice(0, 3);
+  const base = m === 'lyrics' ? av.hitPool.filter(h => !room.used.has(h.u)) : tierPool(room, av).pool;
+  const todo = shuffle(base.filter(h => !lyricCache.has(lyricKey(h)))).slice(0, 3);
   (async () => { for (const s of todo) await getLyrics(s.t, s.artist); })().catch(() => {});
 }
 
@@ -369,8 +382,10 @@ function addPlayer(room, name, screen = false) {
 function availability(room) {
   const sel = room.settings.artists.filter(n => ready(n));
   const hitPool = sel.flatMap(n => {
-    const top = new Set(((findArtist(n) || {}).top || []).map(t => norm(clean(t))));
-    const hits = ready(n).hits.map((h, rank) => ({ ...h, artist: n, rank, classic: top.has(norm(clean(h.t))) }));
+    const entry = findArtist(n) || {};
+    const top = new Set((entry.top || []).map(t => norm(clean(t))));
+    const main = new Set((entry.custom ? [] : entry.songs || []).map(t => norm(clean(t))));
+    const hits = ready(n).hits.map((h, rank) => ({ ...h, artist: n, rank, classic: top.has(norm(clean(h.t))), curated: main.has(norm(clean(h.t))) }));
     if (!hits.some(h => h.classic)) hits.forEach(h => { h.classic = h.rank < 3; });
     return hits;
   });
