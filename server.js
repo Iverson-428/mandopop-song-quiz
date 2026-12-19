@@ -173,6 +173,37 @@ const CREDIT = /[:：]|作詞|作曲|編曲|製作人|監製|混音|錄音|母�
 const clen = s => [...s].length;
 const okLen = l => clen(l) >= 4 && clen(l) <= 22;
 
+// ---------------------------------------------------------------- 試聽片段裡唱到哪幾句
+// preview-sync.json 是離線用語音辨識分析的結果：每首歌的 30 秒試聽片段裡有哪些歌詞、各在片段第幾秒
+// 有分析到的歌，接下一句、搶答接歌會挑片段裡真的有唱的句子出題，題目播那一段、揭曉播答案那句
+let SYNC = {};
+try { SYNC = JSON.parse(fs.readFileSync(path.join(__dirname, 'preview-sync.json'), 'utf8')); } catch { /* 沒有就用原本的方式 */ }
+const syncOf = h => { const x = SYNC[h.artist + '|' + h.t]; return x && x.lines ? x : null; };
+const syncLine = l => l.replace(/\[[^\]]*\]/g, '').replace(/[（(][^)）]*[)）]/g, '').replace(/\s+/g, ' ').trim();
+function syncQuestion(sync, full, avoid) {
+  const L = sync.lines.map(([t, x]) => ({ t, x: toTW(syncLine(x)) })).filter(l => l.x && /[\u4e00-\u9fff]/.test(l.x) && !CREDIT.test(l.x));
+  const all = full || L.map(l => l.x);
+  const times = new Map(); all.forEach(l => times.set(norm(l), (times.get(norm(l)) || 0) + 1));
+  let cands = [];
+  for (let i = 1; i + 1 < L.length; i++) {
+    const [a, b, c] = [L[i - 1], L[i], L[i + 1]];
+    if (a.t < 0 || c.t > sync.dur - 2.5 || c.t - a.t > 22) continue; // 題目兩句和答案都要在片段裡
+    if (!okLen(b.x) || !okLen(c.x) || norm(b.x) === norm(c.x) || norm(a.x) === norm(c.x)) continue;
+    cands.push(i);
+  }
+  if (!cands.length) return null;
+  if (avoid) { const fresh = cands.filter(i => !avoid.has(norm(L[i + 1].x))); if (fresh.length) cands = fresh; }
+  const hook = cands.filter(i => times.get(norm(L[i].x)) >= 2 && times.get(norm(L[i + 1].x)) >= 2);
+  const i = pick(hook.length ? hook : cands), right = L[i + 1].x;
+  const pool = [...new Set(all)].filter(l => okLen(l) && ![right, L[i].x, L[i - 1].x].some(x => norm(x) === norm(l)));
+  pool.sort((a, b) => Math.abs(clen(a) - clen(right)) - Math.abs(clen(b) - clen(right)));
+  const wrong = [];
+  for (const l of shuffle(pool.slice(0, 7))) if (wrong.length < 3 && !wrong.some(w => norm(w) === norm(l))) wrong.push(l);
+  const from = Math.max(0, L[i - 1].t - 0.4);
+  return { prompt: (okLen(L[i - 1].x) ? L[i - 1].x + '\n' : '') + L[i].x, right, wrong, wrongOk: wrong.length >= 3,
+    seek: Math.round(from * 100) / 100, cut: Math.round((L[i + 1].t - 0.25) * 100) / 100, revealSeek: Math.max(0, Math.round((L[i + 1].t - 0.3) * 100) / 100) };
+}
+
 function cleanLines(text) {
   return toTW(String(text)).split(/\r?\n/)
     .map(l => l.replace(/\[[^\]]*\]/g, '').replace(/[（(][^)）]*[)）]/g, '').replace(/\s+/g, ' ').trim())
@@ -297,12 +328,15 @@ const TIERS = [h => h.classic, h => h.curated, h => h.rank < 10, h => h.rank < 2
 const TIER_NAMES = ['超經典', '精選主打', '熱門前 10', '熱門前 20', '熱門前 30', '其他'];
 const lyricKey = h => h.artist + '|' + h.t;
 const noClue = new Set(); // 看歌詞猜歌挑不出線索的歌
-const noLine = new Set(); // 有歌詞、但挑不出好句子的歌（不用每次都再試）
+const noLine = new Set();
+const noSync = new Set(); // 分析過但挑不出題目的歌 // 有歌詞、但挑不出好句子的歌（不用每次都再試）
 const lyricOk = h => lyricCache.get(lyricKey(h)) !== null && !noLine.has(lyricKey(h));
 function tierPool(room, av) {
+  // 試聽片段分析過的歌優先（才播得出題目那段）；都出過了才出沒分析過的
+  const synced = av.hitPool.some(h => syncOf(h) && !noSync.has(lyricKey(h)) && lyricOk(h) && !room.used.has(h.u));
   for (let pass = 0; pass < 2; pass++) {
     for (let t = 0; t < TIERS.length; t++) {
-      const pool = av.hitPool.filter(h => TIERS[t](h) && lyricOk(h) && !room.used.has(h.u));
+      const pool = av.hitPool.filter(h => TIERS[t](h) && lyricOk(h) && !room.used.has(h.u) && (!synced || (syncOf(h) && !noSync.has(lyricKey(h)))));
       if (pool.length) return { pool, tier: t };
     }
     av.hitPool.forEach(h => room.used.delete(h.u)); // 全部出過了：從頭再來
@@ -346,6 +380,15 @@ async function lyricSource(room, av, mode) {
     if (!pool.length) return null;
     for (const s of tryOrder(pool)) {
       const lines = await getLyrics(s.t, s.artist);
+      const sync = syncOf(s);
+      if (sync && !noSync.has(lyricKey(s))) {
+        const got = syncQuestion(sync, lines, room.usedLines);
+        if (got && (mode === 'buzz' || got.wrongOk)) {
+          room.used.add(s.u); room.lastLyric = s.u; room.usedLines.add(norm(got.right));
+          return { s, tier, ...got };
+        }
+        noSync.add(lyricKey(s)); continue; // 片段裡挑不出題目：先跳過，分析過的歌都出完了才用一般方式出
+      }
       if (!lines) continue;
       const got = pickNext(lines, true, room.usedLines); // 都優先挑副歌
       if (!got) { noLine.add(lyricKey(s)); continue; }
@@ -454,6 +497,7 @@ async function makeQuestion(room) {
     if (src) {
       const { s } = src;
       return { mode, prompt: src.prompt, audio: s.u, options: [], answer: -1, revealAudio: s.u,
+        ...(src.cut ? { seek: src.seek, loopEnd: src.cut, revealSeek: src.revealSeek } : {}),
         reveal: { title: clean(s.t), artist: s.artist, art: s.a, year: s.y, line: src.right },
         buzz: { current: null, wrong: [], winner: null, peek: false, remain: 0, heard: '', score: 0, unsure: false, last: null, auto: false, recording: false, readyAt: 0, pressBy: 0 } };
     }
@@ -471,6 +515,9 @@ async function makeQuestion(room) {
         : finalize(mode, src.prompt, null, reveal, src.wrong.map(x => ({ label: x })), { label: src.right });
       q.revealAudio = s.u; // 揭曉時播這首歌
       if (mode === 'next') q.reveal.line = src.right;
+      if (mode === 'next' && src.cut) { // 題目播題目那兩句，播到答案前停住；揭曉從答案那句播
+        q.audio = s.u; q.seek = src.seek; q.stopAt = Math.max(1, src.cut - src.seek); q.revealSeek = src.revealSeek;
+      }
       return q;
     }
     console.log('歌詞庫查不到可用的歌，這題改出聽歌猜歌名');
@@ -582,7 +629,7 @@ function view(room, pid) {
     v.songCount = av.sel.reduce((n, a) => n + ready(a).hits.length + ready(a).deep.length, 0);
   }
   if (q && room.phase !== 'lobby') {
-    v.q = { mode: q.mode, prompt: q.prompt, audio: q.audio, seek: q.seek || 0, stopAt: q.stopAt || 0, options: q.options, startAt: q.startAt, endsAt: q.endsAt,
+    v.q = { mode: q.mode, prompt: q.prompt, audio: q.audio, seek: q.seek || 0, loopEnd: q.loopEnd || 0, stopAt: q.stopAt || 0, options: q.options, startAt: q.startAt, endsAt: q.endsAt,
       myChoice: me ? me.choice : null, dur: q.dur };
     if (q.buzz) {
       const nm = id => (room.players.get(id) || {}).name || '';
@@ -592,7 +639,7 @@ function view(room, pid) {
         recording: q.buzz.recording, readyAt: q.buzz.readyAt, pressBy: q.buzz.pressBy,
         last: q.buzz.last ? { id: q.buzz.last.id, name: nm(q.buzz.last.id), heard: q.buzz.last.heard, auto: q.buzz.last.auto, timeout: q.buzz.last.timeout } : null };
     }
-    if (showAns) { v.q.answer = q.answer; v.q.reveal = q.reveal; v.q.revealAudio = q.revealAudio; }
+    if (showAns) { v.q.answer = q.answer; v.q.reveal = q.reveal; v.q.revealAudio = q.revealAudio; v.q.revealSeek = q.revealSeek ?? null; }
   }
   return v;
 }

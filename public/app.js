@@ -89,7 +89,12 @@ function unlockAudio() {
 document.addEventListener('pointerdown', unlockAudio);
 document.addEventListener('keydown', unlockAudio);
 
-let buzzPaused = false;
+let buzzPaused = false, revealKey = '';
+// 搶答接歌：還沒人搶之前，題目那段一直重播（播到答案那句之前就跳回來，不會先把答案播出來）
+audio.addEventListener('timeupdate', () => {
+  const q = S && S.q;
+  if (q && S.phase === 'playing' && q.loopEnd && audio.currentTime >= q.loopEnd) audio.currentTime = q.seek || 0;
+});
 // 搶答接歌：還沒人搶，片段就播完了 → 從頭再播，音樂不中斷
 audio.addEventListener('ended', () => {
   if (S && S.phase === 'playing' && S.q && S.q.buzz && !S.q.buzz.current) { audio.currentTime = 0; audio.play().catch(() => {}); }
@@ -104,7 +109,9 @@ function syncAudio() {
   if (!src) { if (audioKey) { audio.pause(); audioKey = ''; } clearTimeout(playTimer); clearTimeout(stopTimer); return; }
   if (key === audioKey) {
     // 接下一句：揭曉時從停住的地方接著唱
-    if (S.phase === 'reveal' && (q.mode === 'next' || q.mode === 'buzz') && audio.paused) { clearTimeout(stopTimer); audio.play().catch(() => {}); }
+    if (S.phase === 'reveal' && q.revealSeek != null) { // 揭曉：從答案那句開始播
+      if (revealKey !== key) { revealKey = key; clearTimeout(stopTimer); audio.currentTime = q.revealSeek; audio.play().catch(() => {}); }
+    } else if (S.phase === 'reveal' && (q.mode === 'next' || q.mode === 'buzz') && audio.paused) { clearTimeout(stopTimer); audio.play().catch(() => {}); }
     // 搶答接歌：有人搶到就停音樂，讓他唱
     if (S.phase === 'playing' && q.buzz && q.buzz.current && !audio.paused) { clearTimeout(playTimer); audio.pause(); buzzPaused = true; }
     // 沒答出來：音樂從停的地方繼續播，讓其他人搶
@@ -112,6 +119,13 @@ function syncAudio() {
     return;
   }
   audioKey = key; buzzPaused = false;
+  if (S.phase === 'reveal' && q.revealSeek != null) {
+    revealKey = key; clearTimeout(playTimer); clearTimeout(stopTimer);
+    audio.pause(); audio.src = src; audio.volume = 1; audio.load();
+    audio.addEventListener('loadedmetadata', () => { audio.currentTime = q.revealSeek; }, { once: true });
+    audio.play().catch(() => showSoundTip());
+    return;
+  }
   clearTimeout(playTimer); clearTimeout(stopTimer);
   if (S.phase === 'playing' && q.stopAt) stopTimer = setTimeout(() => audio.pause(), at + q.stopAt * 1000 - now());
   audio.pause(); audio.src = src; audio.volume = 1; audio.load();
