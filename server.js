@@ -207,9 +207,17 @@ function pickNext(lines) {
 }
 
 // 找一首查得到歌詞、而且挑得出好句子的歌（最多試 8 首）
+// 接下一句要大家都會唱，只用每位歌手最紅的前 TOP_NEXT 首（曲庫排序：精選經典歌在前，其次依 iTunes 熱門度）
+const TOP_NEXT = 10;
+const lyricBase = (av, mode) => {
+  if (mode !== 'next') return av.hitPool;
+  const top = av.hitPool.filter(h => h.rank < TOP_NEXT);
+  return top.length >= 8 ? top : av.hitPool;
+};
 async function lyricSource(room, av, mode) {
-  let pool = shuffle(av.hitPool.filter(h => !room.used.has(h.u)));
-  if (pool.length < 5) pool = shuffle([...av.hitPool]);
+  const base = lyricBase(av, mode);
+  let pool = shuffle(base.filter(h => !room.used.has(h.u)));
+  if (pool.length < 5) pool = shuffle([...base]);
   // 已經查過有歌詞的排前面，出題比較快
   pool.sort((a, b) => (lyricCache.get(b.artist + '|' + b.t) ? 1 : 0) - (lyricCache.get(a.artist + '|' + a.t) ? 1 : 0));
   for (const s of pool.filter(s => lyricCache.get(s.artist + '|' + s.t) !== null).slice(0, 8)) {
@@ -226,7 +234,7 @@ function prewarm(room) {
   const m = room.settings.mode;
   if (!['lyrics', 'next', 'mix'].includes(m)) return;
   const av = availability(room);
-  const todo = shuffle(av.hitPool.filter(h => !room.used.has(h.u) && !lyricCache.has(h.artist + '|' + h.t))).slice(0, 3);
+  const todo = shuffle(lyricBase(av, m).filter(h => !room.used.has(h.u) && !lyricCache.has(h.artist + '|' + h.t))).slice(0, 3);
   (async () => { for (const s of todo) await getLyrics(s.t, s.artist); })().catch(() => {});
 }
 
@@ -259,7 +267,7 @@ function addPlayer(room, name, screen = false) {
 // 依玩法產生題目
 function availability(room) {
   const sel = room.settings.artists.filter(n => ready(n));
-  const hitPool = sel.flatMap(n => ready(n).hits.map(h => ({ ...h, artist: n })));
+  const hitPool = sel.flatMap(n => ready(n).hits.map((h, rank) => ({ ...h, artist: n, rank })));
   const deepArtists = sel.filter(n => ready(n).deep.length);
   const enough = hitPool.length >= 4;
   return { title: enough, artist: deepArtists.length >= 2, lyrics: enough, next: enough, hitPool, deepArtists, sel };
