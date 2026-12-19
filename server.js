@@ -237,7 +237,7 @@ function pickNext(lines) {
 // 接下一句要大家都會唱，只用每位歌手最紅的前 TOP_NEXT 首（曲庫排序：精選經典歌在前，其次依 iTunes 熱門度）
 const TOP_NEXT = 10;
 const lyricBase = (av, mode) => {
-  if (mode !== 'next') return av.hitPool;
+  if (mode !== 'next' && mode !== 'buzz') return av.hitPool; // 接下一句、搶答接歌只出最紅的歌
   const top = av.hitPool.filter(h => h.rank < TOP_NEXT);
   return top.length >= 8 ? top : av.hitPool;
 };
@@ -250,7 +250,7 @@ async function lyricSource(room, av, mode) {
   for (const s of pool.filter(s => lyricCache.get(s.artist + '|' + s.t) !== null).slice(0, 8)) {
     const lines = await getLyrics(s.t, s.artist);
     if (!lines) continue;
-    const got = mode === 'next' ? pickNext(lines) : pickLyric(lines, s.t);
+    const got = mode === 'lyrics' ? pickLyric(lines, s.t) : pickNext(lines);
     if (got) { room.used.add(s.u); return { s, ...got }; }
   }
   return null;
@@ -258,7 +258,7 @@ async function lyricSource(room, av, mode) {
 
 // 背景先查幾首的歌詞，下一題就不用等
 function prewarm(room) {
-  const lm = room.settings.modes.filter(x => x === 'lyrics' || x === 'next');
+  const lm = room.settings.modes.filter(x => x === 'lyrics' || x === 'next' || x === 'buzz');
   if (!lm.length) return;
   const m = pick(lm);
   const av = availability(room);
@@ -268,7 +268,7 @@ function prewarm(room) {
 
 // ---------------------------------------------------------------- 房間
 const rooms = new Map();
-const MODES = { title: '聽前奏猜歌名', artist: '聽聲音猜歌手', lyrics: '看歌詞猜歌', next: '看歌詞接下一句' };
+const MODES = { title: '聽前奏猜歌名', artist: '聽聲音猜歌手', lyrics: '看歌詞猜歌', next: '看歌詞接下一句', buzz: '搶答接歌' };
 const MODE_KEYS = Object.keys(MODES);
 const newCode = () => { let c; do { c = String(Math.floor(1000 + Math.random() * 9000)); } while (rooms.has(c)); return c; };
 const newId = () => crypto.randomBytes(8).toString('hex');
@@ -301,7 +301,7 @@ function availability(room) {
   const byG = g => sel.filter(n => genderOf(n) === g);
   const deepArtists = sel.filter(n => ready(n).deep.length && genderOf(n) && byG(genderOf(n)).length >= 4);
   const enough = hitPool.length >= 4;
-  return { title: enough, artist: deepArtists.length >= 1, lyrics: enough, next: enough, hitPool, deepArtists, sel };
+  return { title: enough, artist: deepArtists.length >= 1, lyrics: enough, next: enough, buzz: enough, hitPool, deepArtists, sel };
 }
 
 // 猜歌名的干擾選項：要嘛四個都同一位歌手，要嘛四個都是不同歌手（不會出現三個一樣、一個不同）
@@ -338,6 +338,19 @@ async function makeQuestion(room) {
   if (!room.bag.length) room.bag = shuffle([...modes]);
   let mode = room.bag.shift();
   const allHits = allArtists().filter(a => ready(a.artist)).flatMap(a => ready(a.artist).hits.map(h => ({ ...h, artist: a.artist })));
+
+  if (mode === 'buzz') {
+    // 搶答接歌：播這首熱門歌、顯示前兩句，手機搶答，搶到的人唱出下一句，主持人判定
+    const src = await lyricSource(room, av, 'buzz');
+    if (src) {
+      const { s } = src;
+      return { mode, prompt: src.prompt, audio: s.u, options: [], answer: -1, revealAudio: s.u,
+        reveal: { title: clean(s.t), artist: s.artist, art: s.a, year: s.y, line: src.right },
+        buzz: { current: null, wrong: [], winner: null, peek: false, remain: 0 } };
+    }
+    console.log('歌詞庫查不到可用的歌，這題改出聽歌猜歌名');
+    mode = 'title';
+  }
 
   if (mode === 'lyrics' || mode === 'next') {
     const src = await lyricSource(room, av, mode);
@@ -397,7 +410,8 @@ async function startRound(room) {
   room.q = q;
   const lead = room.q.audio ? 3500 : 2500; // 留時間讓各裝置先載入音樂
   room.q.startAt = Date.now() + lead;
-  room.q.endsAt = room.q.startAt + ((room.q.stopAt || 0) + room.settings.duration) * 1000; // 接下一句：音樂停了才開始算時間
+  room.q.endsAt = room.q.startAt + ((room.q.stopAt || 0) + room.settings.duration) * 1000;
+  room.q.dur = room.q.endsAt - room.q.startAt; // 接下一句：音樂停了才開始算時間
   for (const p of room.players.values()) { p.choice = null; p.answeredAt = 0; p.gain = 0; p.correct = false; }
   room.phase = 'playing';
   room.timer = setTimeout(() => endRound(room), room.q.endsAt - Date.now() + 300);
@@ -409,12 +423,15 @@ function endRound(room) {
   if (room.phase !== 'playing') return;
   clearTimeout(room.timer);
   const dur = room.q.endsAt - room.q.startAt;
+  const bz = room.q.buzz;
+  if (bz) bz.current = null;
   for (const p of room.players.values()) {
-    p.correct = p.choice === room.q.answer;
+    p.correct = bz ? p.id === bz.winner : p.choice === room.q.answer;
     if (p.correct) {
       p.streak++;
       const elapsed = Math.max(0, p.answeredAt - room.q.startAt);
-      p.gain = Math.round(1000 - 500 * Math.min(1, elapsed / dur)) + (p.streak >= 3 ? 100 : 0);
+      // 搶答接歌：唱對固定 1000 分；選擇題越快答對分數越高
+      p.gain = (bz ? 1000 : Math.round(1000 - 500 * Math.min(1, elapsed / dur))) + (p.streak >= 3 ? 100 : 0);
       p.score += p.gain;
     } else { p.streak = 0; p.gain = 0; }
   }
@@ -422,7 +439,7 @@ function endRound(room) {
   const last = room.round >= room.total;
   // 大家都答對：只停 2.5 秒就下一題；有人答錯或沒答才停久一點
   const active = [...room.players.values()].filter(p => !p.screen && (p.connected || p.choice !== null));
-  const allRight = active.length > 0 && active.every(p => p.correct);
+  const allRight = !bz && active.length > 0 && active.every(p => p.correct);
   room.nextAt = Date.now() + (allRight ? 2500 : last ? 6000 : 8000);
   room.timer = setTimeout(() => last ? endGame(room) : startRound(room), room.nextAt - Date.now());
   broadcast(room);
@@ -449,12 +466,17 @@ function view(room, pid) {
   if (room.phase === 'lobby') {
     v.artists = artistList(room);
     const av = availability(room);
-    v.available = { title: av.title, artist: av.artist, lyrics: av.lyrics, next: av.next };
+    v.available = { title: av.title, artist: av.artist, lyrics: av.lyrics, next: av.next, buzz: av.buzz };
     v.songCount = av.sel.reduce((n, a) => n + ready(a).hits.length + ready(a).deep.length, 0);
   }
   if (q && room.phase !== 'lobby') {
     v.q = { mode: q.mode, prompt: q.prompt, audio: q.audio, stopAt: q.stopAt || 0, options: q.options, startAt: q.startAt, endsAt: q.endsAt,
-      myChoice: me ? me.choice : null };
+      myChoice: me ? me.choice : null, dur: q.dur };
+    if (q.buzz) {
+      const nm = id => (room.players.get(id) || {}).name || '';
+      v.q.buzz = { current: q.buzz.current, currentName: nm(q.buzz.current), wrong: q.buzz.wrong, wrongNames: q.buzz.wrong.map(nm),
+        peek: q.buzz.peek, line: q.buzz.peek ? q.reveal.line : null, remain: q.buzz.remain, winnerName: showAns ? nm(q.buzz.winner) : '' };
+    }
     if (showAns) { v.q.answer = q.answer; v.q.reveal = q.reveal; v.q.revealAudio = q.revealAudio; }
   }
   return v;
@@ -543,12 +565,44 @@ const api = {
     const p = room.players.get(b.pid);
     if (!p || p.screen || room.phase !== 'playing') throw [400, '現在不能作答'];
     if (Date.now() < room.q.startAt) throw [400, '還沒開始'];
+    if (room.q.buzz) throw [400, '這題是搶答，請按搶答鈕'];
     if (p.choice !== null) return {};
     const c = +b.choice; if (!(c >= 0 && c < room.q.options.length)) throw [400, '選項錯誤'];
     p.choice = c; p.answeredAt = Date.now();
     const active = [...room.players.values()].filter(x => x.connected && !x.screen);
     if (active.length && active.every(x => x.choice !== null)) endRound(room); else broadcast(room);
     return {};
+  },
+  // 搶答：第一個按的人搶到，計時暫停，等主持人判定
+  async buzz(b, room) {
+    const p = room.players.get(b.pid), q = room.q;
+    if (!p || p.screen || room.phase !== 'playing' || !q || !q.buzz) throw [400, '現在不能搶答'];
+    if (Date.now() < q.startAt) throw [400, '還沒開始'];
+    if (q.buzz.wrong.includes(p.id)) throw [400, '這題你已經唱錯了'];
+    if (q.buzz.current) return { taken: q.buzz.current !== p.id };
+    q.buzz.current = p.id; q.buzz.remain = Math.max(3000, q.endsAt - Date.now());
+    p.choice = 0; p.answeredAt = Date.now();
+    clearTimeout(room.timer);
+    broadcast(room); return {};
+  },
+  // 主持人不確定時可以先看答案（看了之後判唱錯，這題就直接結束，因為大家都看到了）
+  async peek(b, room) {
+    hostOnly(room, b);
+    const q = room.q; if (room.phase !== 'playing' || !q || !q.buzz) return {};
+    q.buzz.peek = true; broadcast(room); return {};
+  },
+  async judge(b, room) {
+    hostOnly(room, b);
+    const q = room.q; if (room.phase !== 'playing' || !q || !q.buzz || !q.buzz.current) return {};
+    const id = q.buzz.current;
+    if (b.ok) { q.buzz.winner = id; endRound(room); return {}; }
+    q.buzz.wrong.push(id); q.buzz.current = null;
+    const active = [...room.players.values()].filter(x => x.connected && !x.screen);
+    if (q.buzz.peek || active.every(x => q.buzz.wrong.includes(x.id))) { endRound(room); return {}; }
+    // 唱錯：這個人這題不能再搶，其他人繼續搶，計時從剛才暫停的地方接著算
+    q.endsAt = Date.now() + q.buzz.remain;
+    room.timer = setTimeout(() => endRound(room), q.buzz.remain + 300);
+    broadcast(room); return {};
   },
   async next(b, room) {
     hostOnly(room, b);

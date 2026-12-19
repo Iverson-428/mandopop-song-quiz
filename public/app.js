@@ -7,8 +7,9 @@ const MODE_DESC = {
   artist: ['🎤 聽聲音猜歌手', '播冷門歌，只靠聲音認人'],
   lyrics: ['📝 看歌詞猜歌', '看一段歌詞，猜是哪首歌'],
   next: ['🎙 看歌詞接下一句', '給前兩句，選出下一句'],
+  buzz: ['🔔 搶答接歌', '手機搶答，搶到的人唱出下一句'],
 };
-const ASK = { title: '這首歌叫什麼？', artist: '這是誰在唱？', lyrics: '這句歌詞出自哪首歌？', next: '下一句是什麼？' };
+const ASK = { title: '這首歌叫什麼？', artist: '這是誰在唱？', lyrics: '這句歌詞出自哪首歌？', next: '下一句是什麼？', buzz: '搶答！誰能接下一句？' };
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const $ = id => document.getElementById(id);
 // 中文輸入法按 Enter 選字時不要當成送出
@@ -97,7 +98,9 @@ function syncAudio() {
   if (!src) { if (audioKey) { audio.pause(); audioKey = ''; } clearTimeout(playTimer); clearTimeout(stopTimer); return; }
   if (key === audioKey) {
     // 接下一句：揭曉時從停住的地方接著唱
-    if (S.phase === 'reveal' && q.mode === 'next' && audio.paused) { clearTimeout(stopTimer); audio.play().catch(() => {}); }
+    if (S.phase === 'reveal' && (q.mode === 'next' || q.mode === 'buzz') && audio.paused) { clearTimeout(stopTimer); audio.play().catch(() => {}); }
+    // 搶答接歌：有人搶到就停音樂，讓他唱
+    if (S.phase === 'playing' && q.buzz && q.buzz.current && !audio.paused) { clearTimeout(playTimer); audio.pause(); }
     return;
   }
   audioKey = key;
@@ -257,7 +260,9 @@ function renderScreen() {
     if (key !== viewKey) {
       viewKey = key;
       const eq = `<div class="eq">${Array.from({ length: 9 }, (_, i) => `<i style="animation-delay:${(i * 0.13) % 1}s"></i>`).join('')}</div>`;
-      const center = q.mode === 'next'
+      const center = q.mode === 'buzz'
+        ? `<div class="lyric next">${esc(q.prompt)}</div>`
+        : q.mode === 'next'
         ? `${q.audio ? `<div id="eqw">${eq}</div>` : ''}<div class="lyric next">${esc(q.prompt)}</div>`
         : q.prompt
         ? `<div class="lyric">${esc(q.prompt)}</div>`
@@ -274,7 +279,7 @@ function renderScreen() {
           </div>
         </div>
         <div>
-          <div class="opts">${q.options.map((o, i) => optHtml(o, i)).join('')}</div>
+          ${q.buzz ? '<div id="bz" class="bz"></div>' : `<div class="opts">${q.options.map((o, i) => optHtml(o, i)).join('')}</div>`}
           <div class="bottombar">
             <div class="answered" id="ans"></div>
             <span class="hbtns"><button class="btn ghost sm" id="stop">結束這局</button><button class="btn ghost" id="skip">直接公布答案 ⏭</button></span>
@@ -287,6 +292,7 @@ function renderScreen() {
     // 局部更新：誰已作答
     const ol = online();
     $('olc').textContent = ol.length;
+    if (q.buzz) { renderBuzz(q.buzz); tick(); return; }
     $('ans').innerHTML = `<span class="muted">已作答 ${ol.filter(p => p.answered).length}/${ol.length}</span>` +
       ol.map(p => `<span class="chip-p ${p.answered ? 'done' : ''}">${p.answered ? '✓ ' : ''}${esc(p.name)}</span>`).join('');
     tick();
@@ -309,7 +315,7 @@ function renderScreen() {
             ${r.line ? `<div class="line">下一句：「${esc(r.line)}」</div>` : ''}
             <div class="t">${esc(r.title)}</div>
             <div class="a">${esc(r.artist)}</div>
-            <div class="muted" style="margin-top:8px">${correct ? `${correct} 人答對` : '沒有人答對 😱'}</div>
+            <div class="muted" style="margin-top:8px">${q.buzz ? (q.buzz.winnerName ? `🎤 ${esc(q.buzz.winnerName)} 唱對了！+1000` : '沒有人接到 😱') : correct ? `${correct} 人答對` : '沒有人答對 😱'}</div>
           </div>
         </div>
         <div class="board">${rankList(S.players.slice(0, 5), true)}</div>
@@ -349,26 +355,49 @@ function renderScreen() {
 
 // 倒數、計時條（只改數字，不重畫整頁）
 let tickTimer = null;
+// 搶答接歌：大螢幕下半部（誰搶到、主持人判定）
+function renderBuzz(bz) {
+  const box = $('bz');
+  const k = [bz.current, bz.wrong.join(), bz.peek].join('|');
+  if (box.dataset.k === k) return;
+  box.dataset.k = k;
+  const wrong = bz.wrongNames.length ? `<div class="muted">唱錯了：${bz.wrongNames.map(esc).join('、')}</div>` : '';
+  if (bz.current) {
+    box.innerHTML = `<div class="bzwho">🎤 ${esc(bz.currentName)} 搶到了！請唱出下一句</div>
+      ${bz.peek ? `<div class="bzline">答案：「${esc(bz.line)}」</div>` : ''}
+      <div class="bzbtns"><button class="btn ok" id="jok">✓ 唱對了</button><button class="btn bad" id="jno">✗ 唱錯了</button>
+      ${bz.peek ? '' : '<button class="btn ghost sm" id="peek">不確定？先看答案</button>'}</div>${wrong}`;
+    $('jok').onclick = e => busy(e.currentTarget, '…', () => post('judge', { ok: true })).catch(() => {});
+    $('jno').onclick = e => busy(e.currentTarget, '…', () => post('judge', { ok: false })).catch(() => {});
+    if ($('peek')) $('peek').onclick = () => post('peek').catch(() => {});
+  } else {
+    box.innerHTML = `<div class="bzwait">🔔 按手機上的「搶答」，搶到的人大聲唱出下一句！</div>${wrong}`;
+  }
+  $('ans').innerHTML = '';
+}
+
 function tick() {
   clearTimeout(tickTimer);
   if (!S || !S.q || (S.phase !== 'playing' && S.phase !== 'reveal')) return;
   const t = now();
   if (S.phase === 'playing') {
     const started = t >= S.q.startAt;
-    const left = Math.max(0, S.q.endsAt - t), dur = S.q.endsAt - S.q.startAt;
+    const singing = S.q.buzz && S.q.buzz.current;
+    const left = singing ? S.q.buzz.remain : Math.max(0, S.q.endsAt - t), dur = S.q.dur || (S.q.endsAt - S.q.startAt);
     if ($('cd') && $('live')) {
       $('cd').hidden = started; $('live').hidden = !started;
       if (!started) $('cd').textContent = Math.ceil((S.q.startAt - t) / 1000);
       else {
-        $('tn').textContent = Math.ceil(left / 1000);
+        $('tn').textContent = singing ? '⏸' : Math.ceil(left / 1000);
         $('tn').classList.toggle('hurry', left < 5000);
         $('tb').style.width = (left / dur * 100) + '%';
       }
     }
     if ($('pcd')) {
-      $('pcd').textContent = started ? `剩 ${Math.ceil(left / 1000)} 秒` : `準備… ${Math.ceil((S.q.startAt - t) / 1000)}`;
+      $('pcd').textContent = started ? (singing ? '暫停計時' : `剩 ${Math.ceil(left / 1000)} 秒`) : `準備… ${Math.ceil((S.q.startAt - t) / 1000)}`;
       $('pcd').classList.toggle('hurry', started && left < 5000);
       document.querySelectorAll('.pbtn').forEach(b => { if (!b.dataset.locked) b.disabled = !started; });
+      const bb = $('buzzbtn'); if (bb && !bb.dataset.locked) bb.disabled = !started;
     }
   }
   if (S.phase === 'reveal' && $('nx')) {
@@ -506,7 +535,7 @@ function renderPhone() {
   if (!me) { toast('你已被移出房間'); return leave(); }
   const rank = S.players.indexOf(me) + 1;
   const q = S.q;
-  const key = [S.phase, S.round, q ? q.myChoice : '', me.score, me.name, S.phase === 'lobby' ? online().length + S.settings.modes.join() + S.settings.rounds : ''].join('|');
+  const key = [S.phase, S.round, q ? q.myChoice : '', q && q.buzz ? q.buzz.current + '|' + q.buzz.wrong.join() : '', me.score, me.name, S.phase === 'lobby' ? online().length + S.settings.modes.join() + S.settings.rounds : ''].join('|');
   if (key === viewKey) return;
   viewKey = key;
   const hdr = `<div class="hdr"><span>👤 ${esc(me.name)}</span><span class="sc">${me.score} 分${S.phase !== 'lobby' ? ` · 第 ${rank} 名` : ''}</span></div>`;
@@ -520,6 +549,25 @@ function renderPhone() {
       <button class="btn ghost" id="lv" style="margin-top:20px">離開房間</button>
     </div></div>`;
     $('lv').onclick = async () => { if (await ask('確定離開這個房間？', '離開')) { await post('leave', {}, true).catch(() => {}); leave(); } };
+    return;
+  }
+
+  if (S.phase === 'playing' && q.buzz) {
+    const bz = q.buzz, mine = bz.current === S.you, out = bz.wrong.includes(S.you);
+    $app.innerHTML = `<div class="phone">${hdr}
+      <div class="pq"><div id="pcd" class="pcd"></div><div class="muted small">第 ${S.round}/${S.settings.rounds} 題 · 搶答接歌</div><div class="plyric">${esc(q.prompt)}……</div></div>
+      <div class="body">${mine ? '<div class="bigicon">🎤</div><h2 style="margin:0">你搶到了！</h2><div>大聲唱出下一句</div><div class="muted small">主持人會判定對不對</div>'
+        : out ? '<div class="bigicon">😵</div><h2 style="margin:0">這題你唱錯了</h2><div class="muted">等其他人搶答</div>'
+        : bz.current ? `<div class="bigicon">⏳</div><h2 style="margin:0">${esc(bz.currentName)} 搶到了</h2><div class="muted">等主持人判定，唱錯的話其他人可以再搶</div>`
+        : '<button class="buzzbtn" id="buzzbtn" disabled>🔔<br>搶答！</button>'}</div>
+    </div>`;
+    const bb = $('buzzbtn');
+    if (bb) bb.onclick = () => {
+      if (navigator.vibrate) navigator.vibrate(60);
+      bb.disabled = true; bb.dataset.locked = 1;
+      post('buzz').then(res => { if (res && res.taken) toast('慢了一步，別人先搶到了'); }).catch(() => { viewKey = ''; render(); });
+    };
+    tick();
     return;
   }
 
@@ -545,7 +593,7 @@ function renderPhone() {
     const answered = me.choice !== null && me.choice !== undefined;
     $app.innerHTML = `<div class="phone">${hdr}<div class="body">
       <div class="bigicon">${me.correct ? '🎉' : (answered ? '😵' : '⌛')}</div>
-      <div class="gain ${me.correct ? 'result-ok' : 'result-bad'}">${me.correct ? '+' + me.gain : (answered ? '答錯了' : '沒作答')}</div>
+      <div class="gain ${me.correct ? 'result-ok' : 'result-bad'}">${me.correct ? '+' + me.gain : q.buzz ? (answered ? '唱錯了' : '沒搶到') : (answered ? '答錯了' : '沒作答')}</div>
       ${me.correct && me.streak >= 3 ? `<div>🔥 ${me.streak} 連對！</div>` : ''}
       <div class="muted">${q.reveal.line ? `下一句：「${esc(q.reveal.line)}」<br>` : ''}答案：${esc(q.reveal.title)}<br>${esc(q.reveal.artist)}</div>
       <div class="rank">目前第 ${rank} 名 / ${S.players.length} 人</div>
