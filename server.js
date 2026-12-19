@@ -144,6 +144,8 @@ function addCustom(room, raw) {
 const findArtist = name => allArtists().find(a => a.artist === name);
 const ready = name => cache.artists[name];
 
+const genderOf = n => (findArtist(n) || {}).g || null; // f / m；自己加的歌手是 null
+
 // 每個房間只顯示內建歌手 + 這個房間主持人自己加的歌手
 function artistList(room) {
   return [...ARTISTS, ...customArtists.filter(a => room.custom.includes(a.artist))].map(a => {
@@ -295,9 +297,11 @@ function addPlayer(room, name, screen = false) {
 function availability(room) {
   const sel = room.settings.artists.filter(n => ready(n));
   const hitPool = sel.flatMap(n => ready(n).hits.map((h, rank) => ({ ...h, artist: n, rank })));
-  const deepArtists = sel.filter(n => ready(n).deep.length);
+  // 猜歌手：答案和選項必須同性別，所以只出「勾選的同性別歌手至少 4 位」那一組的歌手（自己加的歌手不知道性別，不出這個玩法）
+  const byG = g => sel.filter(n => genderOf(n) === g);
+  const deepArtists = sel.filter(n => ready(n).deep.length && genderOf(n) && byG(genderOf(n)).length >= 4);
   const enough = hitPool.length >= 4;
-  return { title: enough, artist: deepArtists.length >= 1 && sel.length >= 4, lyrics: enough, next: enough, hitPool, deepArtists, sel };
+  return { title: enough, artist: deepArtists.length >= 1, lyrics: enough, next: enough, hitPool, deepArtists, sel };
 }
 
 // 猜歌名的干擾選項：要嘛四個都同一位歌手，要嘛四個都是不同歌手（不會出現三個一樣、一個不同）
@@ -309,14 +313,17 @@ function titleOptions(av, ans, allHits) {
     return out.length === 3 ? out : null;
   };
   // 選項只用勾選的歌手：勾不到 4 位就湊不出四位不同歌手，一律出同一位歌手的歌
-  const manyArtists = new Set(av.hitPool.map(h => h.artist)).size >= 4;
+  const g0 = genderOf(ans.artist);
+  const manyArtists = !!g0 && new Set(av.hitPool.filter(h => genderOf(h.artist) === g0).map(h => h.artist)).size >= 4;
   let opts = !manyArtists || Math.random() < 0.4 ? pick3(same) : null;
   if (!opts) {
     // 每位歌手只取一首，確保四個選項是四位不同歌手
-    const src = shuffle(av.hitPool.filter(h => h.artist !== ans.artist && norm(h.t) !== norm(ans.t)));
+    // 四位不同歌手時也要同性別（女歌手的歌，其他三個選項也都是女歌手）
+    const g = genderOf(ans.artist);
+    const src = g ? shuffle(av.hitPool.filter(h => h.artist !== ans.artist && genderOf(h.artist) === g && norm(h.t) !== norm(ans.t))) : [];
     const seen = new Set(), diff = [];
     for (const o of src) if (!seen.has(o.artist) && diff.length < 3) { seen.add(o.artist); diff.push(o); }
-    opts = diff.length === 3 ? diff : (pick3(same) || diff);
+    opts = diff.length === 3 ? diff : (pick3(same) || diff); // 同性別湊不到四位不同歌手時，改出同一位歌手的歌
   }
   return opts.map(o => ({ label: clean(o.t), sub: o.artist }));
 }
@@ -364,12 +371,9 @@ async function makeQuestion(room) {
   const ans = pick(pool); room.used.add(ans.u);
   // 干擾選項：只用同性別的歌手（女生歌就全是女歌手），先挑有勾選的，不夠再從全部同性別歌手補
   const g = (findArtist(n) || {}).g;
-  const same = x => !g || !(findArtist(x) || {}).g || findArtist(x).g === g;
-  const all = allArtists().map(a => a.artist).filter(x => x !== n);
-  const others = [];
-  // 只用勾選的歌手：先挑同性別，勾選的同性別不夠 4 位才用其他勾選的歌手補
-  for (const list of [av.sel.filter(same), av.sel])
-    for (const x of shuffle(list.filter(x => x !== n))) if (others.length < 3 && !others.includes(x)) others.push(x);
+  // 只用勾選、而且同性別的歌手（deepArtists 已經保證這一組至少 4 位），絕不混不同性別
+  const others = shuffle(av.sel.filter(x => x !== n && genderOf(x) === g)).slice(0, 3);
+  if (others.length < 3) return null;
   return finalize(mode, null, ans.u, { ...ans, artist: n }, others.slice(0, 3).map(x => ({ label: x })), { label: n });
 }
 
@@ -529,7 +533,7 @@ const api = {
     hostOnly(room, b);
     if (room.phase === 'playing' || room.phase === 'reveal') throw [400, '比賽已經開始了'];
     const av = availability(room); const ms = room.settings.modes;
-    if (!ms.some(m => av[m])) throw [400, ms.length === 1 && ms[0] === 'artist' ? '聽聲音猜歌手至少要勾 4 位歌手（選項只會出現勾選的歌手）' : '勾選的歌手歌太少（至少要 4 首），請多勾幾位'];
+    if (!ms.some(m => av[m])) throw [400, ms.length === 1 && ms[0] === 'artist' ? '聽聲音猜歌手要勾至少 4 位同性別的歌手（例如 4 位女歌手），選項只會出現勾選、同性別的歌手' : '勾選的歌手歌太少（至少要 4 首），請多勾幾位'];
     for (const p of room.players.values()) { p.score = 0; p.streak = 0; }
     room.total = room.settings.rounds;
     room.round = 0; room.bag = []; // 不清 used：同一個房間連玩好幾局也盡量不重複出題
