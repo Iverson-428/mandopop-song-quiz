@@ -19,7 +19,8 @@ try { cache = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8')); } catch {}
 const customArtists = []; // 主持人臨時加入的歌手
 const saveCache = () => fs.writeFile(CACHE_FILE, JSON.stringify(cache), () => {});
 
-const HIT_TARGET = 30;
+// 每位歌手的熱門歌數量：至少 30 首；歌很多的歌手（周杰倫、蔡依林…）最多收到 60 首，但會留至少 15 首冷門歌給猜歌手
+const HIT_MIN = 30, HIT_MAX = 60, DEEP_KEEP = 15;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const norm = s => String(s).toLowerCase()
   .replace(/[（(\[【].*?[)）\]】]/g, '')
@@ -96,7 +97,7 @@ async function buildArtist(entry) {
   }
   // 每位歌手補到 30 首：照 iTunes 熱門順序補上（猜歌名用）
   for (const t of tracks) {
-    if (hits.length >= HIT_TARGET) break;
+    if (hits.length >= Math.min(HIT_MAX, Math.max(HIT_MIN, tracks.filter(x => x.solo).length - DEEP_KEEP))) break;
     const k = norm(t.t);
     if (hits.some(h => { const hk = norm(h.t); return hk === k || k.startsWith(hk) || hk.startsWith(k); })) continue;
     hits.push(t);
@@ -228,7 +229,7 @@ const lyricBase = (av, mode) => {
 async function lyricSource(room, av, mode) {
   const base = lyricBase(av, mode);
   let pool = shuffle(base.filter(h => !room.used.has(h.u)));
-  if (pool.length < 5) pool = shuffle([...base]);
+  if (pool.length < 5) { base.forEach(h => room.used.delete(h.u)); pool = shuffle([...base]); } // 全部出過一輪才重來
   // 已經查過有歌詞的排前面，出題比較快
   pool.sort((a, b) => (lyricCache.get(b.artist + '|' + b.t) ? 1 : 0) - (lyricCache.get(a.artist + '|' + a.t) ? 1 : 0));
   for (const s of pool.filter(s => lyricCache.get(s.artist + '|' + s.t) !== null).slice(0, 8)) {
@@ -334,15 +335,17 @@ async function makeQuestion(room) {
 
   if (mode === 'title') {
     let pool = av.hitPool.filter(h => !room.used.has(h.u));
-    if (!pool.length) { room.used.clear(); pool = av.hitPool; }
+    if (!pool.length) { av.hitPool.forEach(h => room.used.delete(h.u)); pool = av.hitPool; } // 全部出過一輪才重來
     const ans = pick(pool); room.used.add(ans.u);
     return finalize(mode, null, ans.u, ans, titleOptions(av, ans, allHits), { label: clean(ans.t), sub: ans.artist });
   }
 
   // artist
-  const n = pick(av.deepArtists);
-  let pool = ready(n).deep.filter(t => !room.used.has(t.u));
-  if (!pool.length) pool = ready(n).deep;
+  // 先挑還有沒出過的冷門歌的歌手；全部出完才重來
+  let left = av.deepArtists.filter(x => ready(x).deep.some(t => !room.used.has(t.u)));
+  if (!left.length) { av.deepArtists.forEach(x => ready(x).deep.forEach(t => room.used.delete(t.u))); left = av.deepArtists; }
+  const n = pick(left);
+  const pool = ready(n).deep.filter(t => !room.used.has(t.u));
   const ans = pick(pool); room.used.add(ans.u);
   // 干擾選項：只用同性別的歌手（女生歌就全是女歌手），先挑有勾選的，不夠再從全部同性別歌手補
   const g = (findArtist(n) || {}).g;
@@ -510,7 +513,7 @@ const api = {
     if (!ms.some(m => av[m])) throw [400, ms.length === 1 && ms[0] === 'artist' ? '猜歌手至少要勾 2 位已抓好曲庫的歌手' : '勾選的歌手歌太少（至少要 4 首），請多勾幾位'];
     for (const p of room.players.values()) { p.score = 0; p.streak = 0; }
     room.total = room.settings.rounds;
-    room.round = 0; room.used.clear(); room.bag = [];
+    room.round = 0; room.bag = []; // 不清 used：同一個房間連玩好幾局也盡量不重複出題
     await startRound(room); return {};
   },
   async answer(b, room) {
