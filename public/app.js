@@ -48,6 +48,11 @@ async function post(path, data, quiet) {
 }
 
 // 頁面內的確認視窗（有些瀏覽器會擋掉 confirm()）
+// 主持人中途結束這局，回大廳重新選玩法（分數歸零）
+async function stopGame() {
+  if (await ask('結束這一局、回到大廳？目前的分數會清空', '結束這局')) post('lobby').catch(() => {});
+}
+
 function ask(msg, okText = '確定') {
   return new Promise(res => {
     const d = document.createElement('div');
@@ -265,11 +270,12 @@ function renderScreen() {
           <div class="opts">${q.options.map((o, i) => optHtml(o, i)).join('')}</div>
           <div class="bottombar">
             <div class="answered" id="ans"></div>
-            <button class="btn ghost" id="skip">直接公布答案 ⏭</button>
+            <span class="hbtns"><button class="btn ghost sm" id="stop">結束這局</button><button class="btn ghost" id="skip">直接公布答案 ⏭</button></span>
           </div>
         </div>
       </div>`;
       $('skip').onclick = e => busy(e.currentTarget, '公布中…', () => post('next')).catch(() => {});
+      $('stop').onclick = stopGame;
     }
     // 局部更新：誰已作答
     const ol = online();
@@ -305,11 +311,12 @@ function renderScreen() {
         <div class="opts">${q.options.map((o, i) => optHtml(o, i, i === q.answer ? 'right' : 'dim', whoPicked(i))).join('')}</div>
         <div class="bottombar">
           <div class="muted" id="nx"></div>
-          <button class="btn" id="next">${S.round >= total ? '看最終排名 🏆' : '下一題 ▶'}</button>
+          <span class="hbtns"><button class="btn ghost sm" id="stop">結束這局</button><button class="btn" id="next">${S.round >= total ? '看最終排名 🏆' : '下一題 ▶'}</button></span>
         </div>
       </div>
     </div>`;
     $('next').onclick = e => busy(e.currentTarget, '載入中…', () => post('next')).catch(() => {});
+    $('stop').onclick = stopGame;
     tick();
     return;
   }

@@ -181,10 +181,11 @@ async function getLyrics(title, artist) {
 function pickLyric(lines, title) {
   const k = norm(clean(title));
   const good = l => okLen(l) && !norm(l).includes(k);
-  const cands = lines.map((l, i) => i).filter(i => good(lines[i]) && clen(lines[i]) >= 6);
+  // 線索要夠：兩句連在一起，或單句至少 10 個字
+  const prompt = i => lines[i + 1] && good(lines[i + 1]) ? lines[i] + '\n' + lines[i + 1] : lines[i];
+  const cands = lines.map((l, i) => i).filter(i => good(lines[i]) && clen(prompt(i).replace('\n', '')) >= 10);
   if (!cands.length) return null;
-  const i = pick(cands);
-  return { prompt: lines[i + 1] && good(lines[i + 1]) ? lines[i] + '\n' + lines[i + 1] : lines[i] };
+  return { prompt: prompt(pick(cands)) };
 }
 
 // 接下一句：挑一句「後面接的句子是固定的」，干擾選項用同一首歌裡長度相近的句子

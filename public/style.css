@@ -186,3 +186,6 @@ h1.logo { font-size: clamp(32px, 6vw, 64px); margin: 0 0 6px; letter-spacing: 2p
 .reveal .line { font-size: 24px; font-weight: 800; color: var(--ok); margin-bottom: 4px; }
 .opt .ot, .pbtn > span:last-child { word-break: break-word; }
 .plyric { white-space: pre-line; font-weight: 800; font-size: 17px; background: rgba(0,0,0,.25); border-radius: 12px; padding: 8px 12px; margin-top: 4px; }
+.hbtns { display: flex; gap: 10px; align-items: center; flex-shrink: 0; }
+.btn.sm { padding: 10px 14px; font-size: 14px; opacity: .75; }
+.btn.sm:hover { opacity: 1; }
