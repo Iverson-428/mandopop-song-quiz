@@ -636,10 +636,15 @@ function removePlayer(room, pid, kicked) {
   room.players.delete(pid);
   for (const c of [...room.clients]) if (c.pid === pid) { try { if (kicked) c.res.write('data: {"kicked":true}\n\n'); c.res.end(); } catch {} room.clients.delete(c); }
   if (room.phase === 'playing') {
-    const active = [...room.players.values()].filter(x => x.connected && !x.screen);
-    if (active.length && active.every(x => x.choice !== null)) return endRound(room);
+    if (allAnswered(room)) return endRound(room);
   }
   broadcast(room);
+}
+// 選擇題：還連著的玩家都作答了就提早公布。搶答接歌不適用（只靠主持人判定或時間到），不然有人手機斷線就會把正在唱的人那題結束掉
+function allAnswered(room) {
+  if (!room.q || room.q.buzz) return false;
+  const active = [...room.players.values()].filter(x => x.connected && !x.screen);
+  return active.length > 0 && active.every(x => x.choice !== null);
 }
 function hostOnly(room, b) { if (room.hostId !== b.pid) throw [403, '只有主持人可以操作']; }
 
@@ -661,8 +666,7 @@ function events(req, res, url) {
       pl.connected = false;
       if (room.clients.size === 0) room.emptySince = Date.now();
       if (room.phase === 'playing') {
-        const active = [...room.players.values()].filter(x => x.connected && !x.screen);
-        if (active.length && active.every(x => x.choice !== null)) endRound(room);
+        if (allAnswered(room)) endRound(room);
       }
       broadcast(room);
     }
