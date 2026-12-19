@@ -158,3 +158,30 @@ h1.logo { font-size: clamp(32px, 6vw, 64px); margin: 0 0 6px; letter-spacing: 2p
   .reveal .t { font-size: 32px; }
   .pod { width: 110px; } .pod .nm { font-size: 18px; }
 }
+
+/* ---------- 第二版補充 */
+[hidden] { display: none !important; }
+.lbl { font-size: 14px; color: var(--muted); margin-bottom: -6px; }
+.art .box::after { content: ""; }
+.art.on .box::after { content: "✓"; color: #fff; }
+.mode:disabled { opacity: .45; }
+.live { width: 100%; display: flex; flex-direction: column; align-items: center; gap: 18px; }
+.bottombar { margin-top: 14px; }
+.answered { justify-content: flex-start; align-items: center; }
+.timenum.hurry, .pcd.hurry { color: var(--bad); animation: pulse .5s infinite; }
+.end { text-align: center; }
+.endbtns { margin-top: 28px; display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; }
+.pq { text-align: center; display: flex; flex-direction: column; gap: 4px; }
+.pcd { font-size: 22px; font-weight: 900; }
+.brow .pn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.joinbox .qr { margin-top: 10px; }
+.soundtip { flex-direction: column; line-height: 1.6; cursor: pointer; }
+.btn:disabled { box-shadow: none; }
+.joinbox .qr { max-width: 340px; margin: 10px auto 0; }
+.modal { position: fixed; inset: 0; background: #000a; display: grid; place-items: center; z-index: 20; padding: 20px; animation: pop .2s; }
+.mbox { width: min(420px, 100%); text-align: center; background: #2a1540; }
+.mmsg { font-size: 20px; font-weight: 700; margin: 8px 0 22px; line-height: 1.5; }
+.mbtns { display: flex; gap: 12px; justify-content: center; }
+.lyric.next::after { content: "……」"; }
+.reveal .line { font-size: 24px; font-weight: 800; color: var(--ok); margin-bottom: 4px; }
+.opt .ot, .pbtn > span:last-child { word-break: break-word; }

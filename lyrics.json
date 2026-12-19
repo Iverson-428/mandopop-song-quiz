@@ -1,5 +1,5 @@
 [
-  { "lyric": "", "title": "", "artist": "" },
-  { "lyric": "", "title": "", "artist": "" },
-  { "lyric": "", "title": "", "artist": "" }
+  { "title": "", "artist": "", "lyric": "", "next": "", "wrong": ["", "", ""], "stopAt": 0 },
+  { "title": "", "artist": "", "lyric": "", "next": "", "wrong": ["", "", ""], "stopAt": 0 },
+  { "title": "", "artist": "", "lyric": "", "next": "", "wrong": ["", "", ""], "stopAt": 0 }
 ]
