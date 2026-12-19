@@ -125,14 +125,17 @@ function connect() {
   es.onmessage = e => {
     fails = 0;
     const st = JSON.parse(e.data);
+    if (st.closed || st.kicked) { if (es) es.close(); toast(st.closed ? '主持人已經結束這個房間' : '你已被移出房間'); return leave(); }
     offset = st.serverNow - Date.now();
     S = st; render();
   };
   es.onerror = async () => {
-    if (++fails < 3) return;
+    // 連線被關掉（例如房間不見了）就馬上確認；一般斷線讓瀏覽器自己重連幾次
+    if (++fails < 3 && es.readyState !== EventSource.CLOSED) return;
     try {
       const r = await fetch('/api/join', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: sess.code, pid: sess.pid }) });
       if (r.status === 404) throw 0;
+      if (es && es.readyState === EventSource.CLOSED) connect(); // 房間還在：重新連線
     } catch (e) { if (e === 0) { toast('房間已經關閉了（伺服器可能重新啟動過）'); leave(); } }
   };
 }

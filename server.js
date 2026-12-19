@@ -456,18 +456,18 @@ const api = {
   async close(b, room) {
     hostOnly(room, b); clearTimeout(room.timer);
     rooms.delete(room.code);
-    for (const c of room.clients) { try { c.res.end(); } catch {} }
+    for (const c of room.clients) { try { c.res.write('data: {"closed":true}\n\n'); c.res.end(); } catch {} }
     room.clients.clear(); return {};
   },
   async kick(b, room) {
     hostOnly(room, b);
     if (b.target === room.hostId) throw [400, '不能踢自己'];
-    removePlayer(room, b.target); return {};
+    removePlayer(room, b.target, true); return {};
   },
 };
-function removePlayer(room, pid) {
+function removePlayer(room, pid, kicked) {
   room.players.delete(pid);
-  for (const c of [...room.clients]) if (c.pid === pid) { try { c.res.end(); } catch {} room.clients.delete(c); }
+  for (const c of [...room.clients]) if (c.pid === pid) { try { if (kicked) c.res.write('data: {"kicked":true}\n\n'); c.res.end(); } catch {} room.clients.delete(c); }
   if (room.phase === 'playing') {
     const active = [...room.players.values()].filter(x => x.connected && !x.screen);
     if (active.length && active.every(x => x.choice !== null)) return endRound(room);
