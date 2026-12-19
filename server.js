@@ -451,7 +451,7 @@ async function makeQuestion(room) {
       const { s } = src;
       return { mode, prompt: src.prompt, audio: s.u, options: [], answer: -1, revealAudio: s.u,
         reveal: { title: clean(s.t), artist: s.artist, art: s.a, year: s.y, line: src.right },
-        buzz: { current: null, wrong: [], winner: null, peek: false, remain: 0, heard: '', score: 0, unsure: false, last: null, auto: false } };
+        buzz: { current: null, wrong: [], winner: null, peek: false, remain: 0, heard: '', score: 0, unsure: false, last: null, auto: false, recording: false, readyAt: 0, pressBy: 0 } };
     }
     console.log('歌詞庫查不到可用的歌，這題改出聽歌猜歌名');
     mode = 'title';
@@ -524,7 +524,7 @@ async function startRound(room) {
 
 function endRound(room) {
   if (room.phase !== 'playing') return;
-  clearTimeout(room.timer);
+  clearTimeout(room.timer); clearTimeout(room.prepTimer);
   const dur = room.q.endsAt - room.q.startAt;
   const bz = room.q.buzz;
   if (bz) bz.current = null;
@@ -580,7 +580,8 @@ function view(room, pid) {
       v.q.buzz = { current: q.buzz.current, currentName: nm(q.buzz.current), wrong: q.buzz.wrong, wrongNames: q.buzz.wrong.map(nm),
         peek: q.buzz.peek, line: q.buzz.peek ? q.reveal.line : null, remain: q.buzz.remain, winnerName: showAns ? nm(q.buzz.winner) : '',
         heard: q.buzz.heard, score: Math.round(q.buzz.score * 100), unsure: q.buzz.unsure, auto: showAns && q.buzz.auto,
-        last: q.buzz.last ? { id: q.buzz.last.id, name: nm(q.buzz.last.id), heard: q.buzz.last.heard, auto: q.buzz.last.auto } : null };
+        recording: q.buzz.recording, readyAt: q.buzz.readyAt, pressBy: q.buzz.pressBy,
+        last: q.buzz.last ? { id: q.buzz.last.id, name: nm(q.buzz.last.id), heard: q.buzz.last.heard, auto: q.buzz.last.auto, timeout: q.buzz.last.timeout } : null };
     }
     if (showAns) { v.q.answer = q.answer; v.q.reveal = q.reveal; v.q.revealAudio = q.revealAudio; }
   }
@@ -687,8 +688,13 @@ const api = {
     if (q.buzz.current) return { taken: q.buzz.current !== p.id };
     q.buzz.current = p.id; q.buzz.remain = Math.max(3000, q.endsAt - Date.now());
     q.buzz.heard = ''; q.buzz.score = 0; q.buzz.unsure = false;
+    // 先給一段準備時間，之後搶到的人自己按「開始錄音」再唱；時間內沒按就算沒答出來
+    q.buzz.recording = false; q.buzz.readyAt = Date.now() + PREP_GAP; q.buzz.pressBy = q.buzz.readyAt + PRESS_MS;
     p.choice = 0; p.answeredAt = Date.now();
-    clearTimeout(room.timer);
+    clearTimeout(room.timer); clearTimeout(room.prepTimer);
+    room.prepTimer = setTimeout(() => {
+      if (room.phase === 'playing' && room.q === q && q.buzz.current === p.id && !q.buzz.recording) buzzWrong(room, true, true);
+    }, PREP_GAP + PRESS_MS + 500);
     broadcast(room); return {};
   },
   // 主持人不確定時可以先看答案（看了之後判唱錯，這題就直接結束，因為大家都看到了）
@@ -703,10 +709,22 @@ const api = {
     if (b.ok) { q.buzz.winner = q.buzz.current; q.buzz.auto = false; endRound(room); return {}; }
     buzzWrong(room, false); return {};
   },
+  // 搶到的人按下「開始錄音」
+  async record(b, room) {
+    const q = room.q, bz = q && q.buzz;
+    if (room.phase !== 'playing' || !bz || bz.current !== b.pid) throw [400, '現在不能錄音'];
+    if (bz.recording) return {};
+    bz.recording = true;
+    clearTimeout(room.prepTimer);
+    room.prepTimer = setTimeout(() => { // 手機一直沒回報結果（斷線之類）：交給主持人
+      if (room.phase === 'playing' && room.q === q && bz.current === b.pid && !bz.unsure) { bz.unsure = true; broadcast(room); }
+    }, SING_MAX);
+    broadcast(room); return {};
+  },
   // 搶到的人的手機傳來語音辨識的文字（唱的過程中會一直傳，done 代表唱完了）
   async sing(b, room) {
     const q = room.q, bz = q && q.buzz;
-    if (room.phase !== 'playing' || !bz || bz.current !== b.pid) return {};
+    if (room.phase !== 'playing' || !bz || bz.current !== b.pid || !bz.recording) return {};
     const text = String(b.text || '').replace(/\s+/g, ' ').trim().slice(0, 300);
     bz.heard = text; bz.score = singScore(text, q.reveal.line);
     if (bz.score >= SING_OK) { bz.winner = b.pid; bz.auto = true; endRound(room); return { result: 'ok' }; }
@@ -778,12 +796,18 @@ function allAnswered(room) {
   return active.length > 0 && active.every(x => x.choice !== null);
 }
 // 唱錯：這個人這題不能再搶，其他人繼續搶，計時從剛才暫停的地方接著算
-function buzzWrong(room, auto) {
+const PREP_GAP = 3000;  // 搶到後先空 3 秒準備
+const PRESS_MS = 10000; // 之後 10 秒內要按「開始錄音」
+const SING_MAX = 25000; // 錄音後 25 秒手機還沒結果就交給主持人
+const RESUME_MIN = 8000; // 唱錯後繼續播歌，至少留 8 秒給別人搶
+function buzzWrong(room, auto, timeout = false) {
   const q = room.q, bz = q.buzz, id = bz.current;
-  bz.wrong.push(id); bz.current = null;
-  bz.last = { id, heard: bz.heard, auto }; bz.heard = ''; bz.score = 0; bz.unsure = false;
+  clearTimeout(room.prepTimer);
+  bz.wrong.push(id); bz.current = null; bz.recording = false;
+  bz.last = { id, heard: bz.heard, auto, timeout }; bz.heard = ''; bz.score = 0; bz.unsure = false;
   const active = [...room.players.values()].filter(x => x.connected && !x.screen);
   if (bz.peek || active.every(x => bz.wrong.includes(x.id))) return endRound(room);
+  bz.remain = Math.max(bz.remain, RESUME_MIN);
   q.endsAt = Date.now() + bz.remain;
   room.timer = setTimeout(() => endRound(room), bz.remain + 300);
   broadcast(room);

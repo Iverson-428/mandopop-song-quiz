@@ -218,3 +218,5 @@ h1.logo { font-size: clamp(32px, 6vw, 64px); margin: 0 0 6px; letter-spacing: 2p
 .micdot { width: 12px; height: 12px; border-radius: 50%; background: #8a7a99; flex: none; }
 .micdot.on { background: #ff4d6d; animation: micblink 1s infinite; }
 @keyframes micblink { 50% { opacity: .25; } }
+
+.recbtn{font-size:1.3em;padding:18px 28px;margin:10px 0}
