@@ -5,8 +5,8 @@ const KEYS = ['A', 'B', 'C', 'D'];
 const MODE_DESC = {
   title: ['🎵 聽前奏猜歌名', '播熱門歌，選出歌名'],
   artist: ['🎤 聽聲音猜歌手', '播冷門歌，只靠聲音認人'],
-  lyrics: ['📝 看歌詞猜歌', '從 lyrics.json 出題'],
-  next: ['🎙 聽歌接下一句', '從 lyrics.json 出題'],
+  lyrics: ['📝 看歌詞猜歌', '看一段歌詞，猜是哪首歌'],
+  next: ['🎙 看歌詞接下一句', '給前兩句，選出下一句'],
   mix: ['🎲 綜合大亂鬥', '題型隨機出'],
 };
 const ASK = { title: '這首歌叫什麼？', artist: '這是誰在唱？', lyrics: '這句歌詞出自哪首歌？', next: '下一句是什麼？' };
@@ -447,8 +447,7 @@ function updateLobby() {
     ? players.map(p => `<span class="chip-p">${esc(p.name)}<button class="x" data-kick="${esc(p.id)}" data-name="${esc(p.name)}" title="移出">✕</button></span>`).join('')
     : '<span class="muted">等待玩家掃碼加入…</span>';
   $('modes').innerHTML = Object.keys(MODE_DESC).map(m => {
-    const desc = m === 'lyrics' ? (S.lyricsCount ? `題庫有 ${S.lyricsCount} 題` : '題庫是空的，要先填 lyrics.json')
-      : m === 'next' ? (av.next ? `題庫有 ${S.nextCount} 題` : '要先在 lyrics.json 填下一句') : MODE_DESC[m][1];
+    const desc = MODE_DESC[m][1];
     return `<button class="mode ${s.mode === m ? 'on' : ''}" data-mode="${m}" ${av[m] ? '' : 'disabled'}><b>${MODE_DESC[m][0]}</b><span>${desc}</span></button>`;
   }).join('');
   $('nums').innerHTML = `
@@ -464,7 +463,7 @@ function updateLobby() {
   const modeOk = av[s.mode];
   $('start').disabled = !players.length || !modeOk;
   $('starttip').textContent = !players.length ? '至少要有 1 位玩家加入'
-    : !modeOk ? (s.mode === 'artist' ? '聽聲音猜歌手至少要勾 2 位歌手' : s.mode === 'lyrics' ? '歌詞題庫是空的' : s.mode === 'next' ? '接下一句的題庫不夠' : '請多勾幾位歌手')
+    : !modeOk ? (s.mode === 'artist' ? '聽聲音猜歌手至少要勾 2 位歌手' : '請多勾幾位歌手')
     : '音樂只會從這台裝置播放，記得開喇叭 🔊';
 }
 
@@ -495,7 +494,7 @@ function renderPhone() {
     const picked = q.myChoice;
     const has = picked !== null && picked !== undefined;
     $app.innerHTML = `<div class="phone">${hdr}
-      <div class="pq"><div id="pcd" class="pcd"></div><div class="muted small">第 ${S.round}/${S.settings.rounds} 題 · ${ASK[q.mode]}</div></div>
+      <div class="pq"><div id="pcd" class="pcd"></div><div class="muted small">第 ${S.round}/${S.settings.rounds} 題 · ${ASK[q.mode]}</div>${q.prompt && !has ? `<div class="plyric">${esc(q.prompt)}</div>` : ''}</div>
       ${has
         ? `<div class="body"><div class="bigicon">📨</div><h2 style="margin:0">已送出 ${KEYS[picked]}</h2><div class="muted">${esc(q.options[picked].label)}</div><div class="muted small">等其他人作答，答案看大螢幕</div></div>`
         : `<div class="pbtns">${q.options.map((o, i) => `<button class="pbtn o${i}" data-c="${i}" disabled><span class="k">${KEYS[i]}</span><span>${esc(o.label)}${o.sub ? `<span class="s">${esc(o.sub)}</span>` : ''}</span></button>`).join('')}</div>`}

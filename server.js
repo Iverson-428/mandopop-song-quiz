@@ -11,7 +11,6 @@ try { QR = require('qrcode'); } catch { /* 沒裝 qrcode 也能玩，只是沒�
 const PORT = +process.env.PORT || 3000;
 const ROOT = __dirname;
 const CACHE_FILE = path.join(ROOT, 'songs-cache.json');
-const LYRICS_FILE = path.join(ROOT, 'lyrics.json');
 const ARTISTS = require('./songs.js');
 
 // ---------------------------------------------------------------- 曲庫
@@ -131,22 +130,109 @@ function artistList() {
   });
 }
 
-const wrongLines = l => (Array.isArray(l.wrong) ? l.wrong : []).map(x => String(x || '').trim()).filter(Boolean);
-function findTrack(title, artist) {
-  const c = ready(artist); if (!c) return null;
-  const k = norm(title);
-  return [...c.hits, ...c.deep].find(t => norm(t.t) === k) || [...c.hits, ...c.deep].find(t => norm(t.t).startsWith(k)) || null;
+// ---------------------------------------------------------------- 歌詞（出題時向 LRCLIB 公開歌詞庫查詢，簡體自動轉繁體）
+let toTW = s => s, toCN = s => s;
+try {
+  const OpenCC = require('opencc-js');
+  toTW = OpenCC.Converter({ from: 'cn', to: 'tw' });
+  toCN = OpenCC.Converter({ from: 'tw', to: 'cn' });
+} catch { /* 沒裝 opencc-js 就不轉換 */ }
+const lyricCache = new Map(); // 'artist|title' → 句子陣列；查不到存 null
+// 去掉作詞作曲這類工作人員名單（幾乎都有冒號）
+const CREDIT = /[:：]|作詞|作曲|編曲|製作人|監製|混音|錄音|母帶|版權所有|OP\s*\/|SP\s*\//i;
+const clen = s => [...s].length;
+const okLen = l => clen(l) >= 4 && clen(l) <= 22;
+
+function cleanLines(text) {
+  return toTW(String(text)).split(/\r?\n/)
+    .map(l => l.replace(/\[[^\]]*\]/g, '').replace(/[（(][^)）]*[)）]/g, '').replace(/\s+/g, ' ').trim())
+    .filter(l => l && !CREDIT.test(l) && /[\u4e00-\u9fff]/.test(l));
 }
-function loadLyrics() {
+
+async function lrclib(params) {
   try {
-    return JSON.parse(fs.readFileSync(LYRICS_FILE, 'utf8'))
-      .filter(x => x && String(x.lyric || '').trim() && String(x.title || '').trim() && String(x.artist || '').trim());
+    const r = await fetch('https://lrclib.net/api/search?' + new URLSearchParams(params), {
+      headers: { 'User-Agent': 'mandopop-song-quiz (home party game)' }, signal: AbortSignal.timeout(6000) });
+    return r.ok ? await r.json() : [];
   } catch { return []; }
+}
+
+async function getLyrics(title, artist) {
+  const key = artist + '|' + title;
+  if (lyricCache.has(key)) return lyricCache.get(key);
+  const t = clean(title), k = norm(t);
+  const entry = findArtist(artist) || {};
+  const name = entry.term || artist;
+  // 歌名要對得上，避免抓到同名不同歌
+  const match = res => res.find(x => {
+    const n = norm(toTW(x.trackName || ''));
+    return x.plainLyrics && !x.instrumental && n && (n.startsWith(k) || k.startsWith(n));
+  });
+  let hit = match(await lrclib({ track_name: t, artist_name: name }));
+  if (!hit) hit = match(await lrclib({ track_name: toCN(t), artist_name: toCN(name) }));
+  if (!hit) hit = match(await lrclib({ q: `${t} ${name}` }));
+  const lines = hit ? cleanLines(hit.plainLyrics) : null;
+  const ok = lines && lines.length >= 8 ? lines : null;
+  lyricCache.set(key, ok);
+  return ok;
+}
+
+// 看歌詞猜歌：挑一段不含歌名的歌詞（兩句比較好猜）
+function pickLyric(lines, title) {
+  const k = norm(clean(title));
+  const good = l => okLen(l) && !norm(l).includes(k);
+  const cands = lines.map((l, i) => i).filter(i => good(lines[i]) && clen(lines[i]) >= 6);
+  if (!cands.length) return null;
+  const i = pick(cands);
+  return { prompt: lines[i + 1] && good(lines[i + 1]) ? lines[i] + '\n' + lines[i + 1] : lines[i] };
+}
+
+// 接下一句：挑一句「後面接的句子是固定的」，干擾選項用同一首歌裡長度相近的句子
+function pickNext(lines) {
+  const nextOf = new Map();
+  lines.forEach((l, i) => { if (i + 1 < lines.length) (nextOf.get(l) || nextOf.set(l, new Set()).get(l)).add(lines[i + 1]); });
+  const cands = [];
+  for (let i = 1; i + 1 < lines.length; i++) {
+    const cur = lines[i], nx = lines[i + 1];
+    if (okLen(cur) && okLen(nx) && norm(cur) !== norm(nx) && nextOf.get(cur).size === 1) cands.push(i);
+  }
+  if (!cands.length) return null;
+  const i = pick(cands), right = lines[i + 1];
+  const pool = [...new Set(lines)].filter(l => okLen(l) && ![right, lines[i], lines[i - 1]].some(x => norm(x) === norm(l)));
+  pool.sort((a, b) => Math.abs(clen(a) - clen(right)) - Math.abs(clen(b) - clen(right)));
+  const wrong = [];
+  for (const l of shuffle(pool.slice(0, 7))) if (wrong.length < 3 && !wrong.some(w => norm(w) === norm(l))) wrong.push(l);
+  if (wrong.length < 3) return null;
+  return { prompt: (okLen(lines[i - 1]) ? lines[i - 1] + '\n' : '') + lines[i], right, wrong };
+}
+
+// 找一首查得到歌詞、而且挑得出好句子的歌（最多試 8 首）
+async function lyricSource(room, av, mode) {
+  let pool = shuffle(av.hitPool.filter(h => !room.used.has(h.u)));
+  if (pool.length < 5) pool = shuffle([...av.hitPool]);
+  // 已經查過有歌詞的排前面，出題比較快
+  pool.sort((a, b) => (lyricCache.get(b.artist + '|' + b.t) ? 1 : 0) - (lyricCache.get(a.artist + '|' + a.t) ? 1 : 0));
+  for (const s of pool.filter(s => lyricCache.get(s.artist + '|' + s.t) !== null).slice(0, 8)) {
+    const lines = await getLyrics(s.t, s.artist);
+    if (!lines) continue;
+    const got = mode === 'next' ? pickNext(lines) : pickLyric(lines, s.t);
+    if (got) { room.used.add(s.u); return { s, ...got }; }
+  }
+  return null;
+}
+
+// 背景先查幾首的歌詞，下一題就不用等
+function prewarm(room) {
+  const m = room.settings.mode;
+  if (!['lyrics', 'next', 'mix'].includes(m)) return;
+  const av = availability(room);
+  const todo = shuffle(av.hitPool.filter(h => !room.used.has(h.u) && !lyricCache.has(h.artist + '|' + h.t))).slice(0, 3);
+  (async () => { for (const s of todo) await getLyrics(s.t, s.artist); })().catch(() => {});
 }
 
 // ---------------------------------------------------------------- 房間
 const rooms = new Map();
-const MODES = { title: '聽前奏猜歌名', artist: '聽聲音猜歌手', lyrics: '看歌詞猜歌', next: '聽歌接下一句', mix: '綜合大亂鬥' };
+const MODES = { title: '聽前奏猜歌名', artist: '聽聲音猜歌手', lyrics: '看歌詞猜歌', next: '看歌詞接下一句', mix: '綜合大亂鬥' };
 const newCode = () => { let c; do { c = String(Math.floor(1000 + Math.random() * 9000)); } while (rooms.has(c)); return c; };
 const newId = () => crypto.randomBytes(8).toString('hex');
 const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
@@ -154,7 +240,7 @@ const pick = a => a[Math.floor(Math.random() * a.length)];
 
 function createRoom() {
   const room = {
-    code: newCode(), hostId: null, players: new Map(), clients: new Set(),
+    code: newCode(), hostId: null, players: new Map(), clients: new Set(), gen: 0,
     phase: 'lobby', round: 0, q: null, timer: null, nextAt: 0, used: new Set(), emptySince: Date.now(),
     settings: { mode: 'title', rounds: 10, duration: 20, artists: ARTISTS.filter(a => a.on).map(a => a.artist) },
   };
@@ -175,17 +261,24 @@ function availability(room) {
   const sel = room.settings.artists.filter(n => ready(n));
   const hitPool = sel.flatMap(n => ready(n).hits.map(h => ({ ...h, artist: n })));
   const deepArtists = sel.filter(n => ready(n).deep.length);
-  const lyrics = loadLyrics();
-  // 接下一句：要有 next；至少要湊得出 2 個選項（自己填 wrong，或題庫裡有別的句子）
-  const nextList = lyrics.filter(l => String(l.next || '').trim());
-  const nextOk = nextList.length >= 2 || nextList.some(l => wrongLines(l).length);
-  return {
-    title: hitPool.length >= 4, artist: deepArtists.length >= 2, lyrics: lyrics.length >= 1, next: nextOk,
-    hitPool, deepArtists, lyricList: lyrics, nextList, sel,
-  };
+  const enough = hitPool.length >= 4;
+  return { title: enough, artist: deepArtists.length >= 2, lyrics: enough, next: enough, hitPool, deepArtists, sel };
 }
 
-function makeQuestion(room) {
+// 猜歌名的干擾選項：一部分挑同一位歌手的歌，讓題目更難
+function titleOptions(av, ans, allHits) {
+  const same = shuffle(av.hitPool.filter(h => h.artist === ans.artist && norm(h.t) !== norm(ans.t)));
+  const other = shuffle((av.hitPool.length >= 8 ? av.hitPool : allHits).filter(h => h.artist !== ans.artist));
+  const opts = [];
+  while (opts.length < 3 && (same.length || other.length)) {
+    const src = (Math.random() < 0.4 && same.length) || !other.length ? same : other;
+    const o = src.shift();
+    if (!opts.some(x => norm(x.t) === norm(o.t)) && norm(o.t) !== norm(ans.t)) opts.push(o);
+  }
+  return opts.map(o => ({ label: clean(o.t), sub: o.artist }));
+}
+
+async function makeQuestion(room) {
   const av = availability(room);
   const modes = ['title', 'artist', 'lyrics', 'next'].filter(m => av[m]);
   if (!modes.length) return null;
@@ -193,78 +286,42 @@ function makeQuestion(room) {
   if (mode === 'mix' || !av[mode]) mode = pick(modes); // 選的玩法出不了題時，改出其他玩法，不會卡死
   const allHits = allArtists().filter(a => ready(a.artist)).flatMap(a => ready(a.artist).hits.map(h => ({ ...h, artist: a.artist })));
 
+  if (mode === 'lyrics' || mode === 'next') {
+    const src = await lyricSource(room, av, mode);
+    if (src) {
+      const { s } = src;
+      const reveal = { t: s.t, artist: s.artist, a: s.a, y: s.y };
+      const q = mode === 'lyrics'
+        ? finalize(mode, src.prompt, null, reveal, titleOptions(av, s, allHits), { label: clean(s.t), sub: s.artist })
+        : finalize(mode, src.prompt, null, reveal, src.wrong.map(x => ({ label: x })), { label: src.right });
+      q.revealAudio = s.u; // 揭曉時播這首歌
+      if (mode === 'next') q.reveal.line = src.right;
+      return q;
+    }
+    console.log('歌詞庫查不到可用的歌，這題改出聽歌猜歌名');
+    mode = 'title';
+  }
+
   if (mode === 'title') {
     let pool = av.hitPool.filter(h => !room.used.has(h.u));
     if (!pool.length) { room.used.clear(); pool = av.hitPool; }
     const ans = pick(pool); room.used.add(ans.u);
-    // 干擾選項：一半機率挑同一位歌手的歌，讓題目更難
-    const same = shuffle(av.hitPool.filter(h => h.artist === ans.artist && norm(h.t) !== norm(ans.t)));
-    const other = shuffle((av.hitPool.length >= 8 ? av.hitPool : allHits).filter(h => h.artist !== ans.artist));
-    const opts = [];
-    while (opts.length < 3 && (same.length || other.length)) {
-      const src = (Math.random() < 0.4 && same.length) || !other.length ? same : other;
-      const o = src.shift();
-      if (!opts.some(x => norm(x.t) === norm(o.t))) opts.push(o);
-    }
-    return finalize(mode, null, ans.u, ans, opts.map(o => ({ label: clean(o.t), sub: o.artist })), { label: clean(ans.t), sub: ans.artist });
+    return finalize(mode, null, ans.u, ans, titleOptions(av, ans, allHits), { label: clean(ans.t), sub: ans.artist });
   }
 
-  if (mode === 'artist') {
-    const n = pick(av.deepArtists);
-    let pool = ready(n).deep.filter(t => !room.used.has(t.u));
-    if (!pool.length) pool = ready(n).deep;
-    const ans = pick(pool); room.used.add(ans.u);
-    // 干擾選項：先挑同性別的已勾選歌手，不夠再找其他歌手，避免一聽男女聲就猜到
-    const g = (findArtist(n) || {}).g;
-    const same = x => !g || !(findArtist(x) || {}).g || findArtist(x).g === g;
-    const all = allArtists().map(a => a.artist).filter(x => x !== n);
-    const others = [];
-    for (const list of [av.sel.filter(same), all.filter(same), av.sel, all])
-      for (const x of shuffle(list.filter(x => x !== n))) if (others.length < 3 && !others.includes(x)) others.push(x);
-    return finalize(mode, null, ans.u, { ...ans, artist: n }, others.slice(0, 3).map(x => ({ label: x })), { label: n });
-  }
-
-  if (mode === 'next') {
-    let pool = av.nextList.filter(l => !room.used.has('N' + l.lyric + l.next));
-    if (!pool.length) pool = av.nextList;
-    const ans = pick(pool); room.used.add('N' + ans.lyric + ans.next);
-    const right = String(ans.next).trim();
-    const lines = [];
-    // 干擾選項：先用自己填的 wrong，不夠再拿題庫裡其他句子
-    const others = shuffle(av.lyricList.flatMap(l => [l.next, l.lyric]).map(x => String(x || '').trim()));
-    for (const x of [...shuffle(wrongLines(ans)), ...others]) {
-      if (lines.length >= 3) break;
-      if (x && norm(x) !== norm(right) && norm(x) !== norm(ans.lyric) && !lines.some(y => norm(y) === norm(x))) lines.push(x);
-    }
-    const match = findTrack(ans.title, ans.artist);
-    const stopAt = +ans.stopAt > 0 && +ans.stopAt < 30 ? +ans.stopAt : 0;
-    const reveal = { t: ans.title, artist: ans.artist, a: match ? match.a : '', y: match ? match.y : 0 };
-    // 有填 stopAt 而且曲庫找得到這首：先播到 stopAt 停住，揭曉時接著播
-    const q = finalize(mode, String(ans.lyric).trim(), match && stopAt ? match.u : null, reveal, lines.map(x => ({ label: x })), { label: right });
-    q.stopAt = match && stopAt ? stopAt : 0;
-    q.revealAudio = match ? match.u : null;
-    q.reveal.line = right;
-    return q;
-  }
-
-  // lyrics
-  let pool = av.lyricList.filter(l => !room.used.has('L' + l.lyric));
-  if (!pool.length) pool = av.lyricList;
-  const ans = pick(pool); room.used.add('L' + ans.lyric);
-  const lyricOthers = shuffle(av.lyricList.filter(l => norm(l.title) !== norm(ans.title))).map(l => ({ t: l.title, artist: l.artist }));
-  const hitOthers = shuffle(allHits.filter(h => norm(h.t) !== norm(ans.title)));
-  const opts = [];
-  for (const o of [...lyricOthers, ...hitOthers]) {
-    if (opts.length >= 3) break;
-    if (!opts.some(x => norm(x.t) === norm(o.t))) opts.push(o);
-  }
-  // 揭曉時順便播這首歌（如果曲庫裡有）
-  const match = allHits.find(h => norm(h.t) === norm(ans.title) && h.artist === ans.artist)
-    || (ready(ans.artist) && ready(ans.artist).deep.find(t => norm(t.t) === norm(ans.title)));
-  const reveal = { t: ans.title, artist: ans.artist, a: match ? match.a : '', y: match ? match.y : 0 };
-  const q = finalize(mode, String(ans.lyric).trim(), null, reveal, opts.map(o => ({ label: o.t, sub: o.artist })), { label: ans.title, sub: ans.artist });
-  q.revealAudio = match ? match.u : null;
-  return q;
+  // artist
+  const n = pick(av.deepArtists);
+  let pool = ready(n).deep.filter(t => !room.used.has(t.u));
+  if (!pool.length) pool = ready(n).deep;
+  const ans = pick(pool); room.used.add(ans.u);
+  // 干擾選項：先挑同性別的已勾選歌手，不夠再找其他歌手，避免一聽男女聲就猜到
+  const g = (findArtist(n) || {}).g;
+  const same = x => !g || !(findArtist(x) || {}).g || findArtist(x).g === g;
+  const all = allArtists().map(a => a.artist).filter(x => x !== n);
+  const others = [];
+  for (const list of [av.sel.filter(same), all.filter(same), av.sel, all])
+    for (const x of shuffle(list.filter(x => x !== n))) if (others.length < 3 && !others.includes(x)) others.push(x);
+  return finalize(mode, null, ans.u, { ...ans, artist: n }, others.slice(0, 3).map(x => ({ label: x })), { label: n });
 }
 
 function finalize(mode, prompt, audio, reveal, wrong, right) {
@@ -273,10 +330,15 @@ function finalize(mode, prompt, audio, reveal, wrong, right) {
     reveal: { title: clean(reveal.t), artist: reveal.artist, art: reveal.a, year: reveal.y }, revealAudio: audio };
 }
 
-function startRound(room) {
+async function startRound(room) {
+  if (room.starting) return;
+  room.starting = true;
   clearTimeout(room.timer);
+  const gen = room.gen;
   let q = null;
-  try { q = makeQuestion(room); } catch (e) { console.error('出題失敗', e); }
+  try { q = await makeQuestion(room); } catch (e) { console.error('出題失敗', e); }
+  room.starting = false;
+  if (gen !== room.gen || !rooms.has(room.code)) return; // 等歌詞期間主持人回大廳或關房了
   if (!q) return endGame(room);
   room.round++;
   room.q = q;
@@ -287,6 +349,7 @@ function startRound(room) {
   room.phase = 'playing';
   room.timer = setTimeout(() => endRound(room), room.q.endsAt - Date.now() + 300);
   broadcast(room);
+  prewarm(room);
 }
 
 function endRound(room) {
@@ -333,9 +396,7 @@ function view(room, pid) {
   if (room.phase === 'lobby') {
     v.artists = artistList();
     const av = availability(room);
-    v.available = { title: av.title, artist: av.artist, lyrics: av.lyrics, next: av.next, mix: av.title || av.artist || av.lyrics || av.next };
-    v.nextCount = av.nextList.length;
-    v.lyricsCount = av.lyricList.length;
+    v.available = { title: av.title, artist: av.artist, lyrics: av.lyrics, next: av.next, mix: av.title || av.artist };
     v.songCount = av.sel.reduce((n, a) => n + ready(a).hits.length + ready(a).deep.length, 0);
   }
   if (q && room.phase !== 'lobby') {
@@ -417,14 +478,12 @@ const api = {
     const av = availability(room); const m = room.settings.mode;
     if (m === 'title' && !av.title) throw [400, '勾選的歌手主打歌太少（至少要 4 首），請多勾幾位或等曲庫抓完'];
     if (m === 'artist' && !av.artist) throw [400, '猜歌手至少要勾 2 位已抓好曲庫的歌手'];
-    if (m === 'lyrics' && !av.lyrics) throw [400, '歌詞題庫是空的，請先在 lyrics.json 填入歌詞'];
-    if (m === 'next' && !av.next) throw [400, '接下一句的題庫不夠，請在 lyrics.json 填 next（至少 2 題，或填 wrong）'];
-    if (m === 'mix' && !(av.title || av.artist || av.lyrics || av.next)) throw [400, '目前沒有可出的題目'];
+    if ((m === 'lyrics' || m === 'next') && !av.lyrics) throw [400, '勾選的歌手歌太少（至少要 4 首），請多勾幾位'];
+    if (m === 'mix' && !(av.title || av.artist)) throw [400, '目前沒有可出的題目'];
     for (const p of room.players.values()) { p.score = 0; p.streak = 0; }
-    room.total = m === 'lyrics' ? Math.min(room.settings.rounds, av.lyricList.length)
-      : m === 'next' ? Math.min(room.settings.rounds, av.nextList.length) : room.settings.rounds;
+    room.total = room.settings.rounds;
     room.round = 0; room.used.clear();
-    startRound(room); return {};
+    await startRound(room); return {};
   },
   async answer(b, room) {
     const p = room.players.get(b.pid);
@@ -440,11 +499,11 @@ const api = {
   async next(b, room) {
     hostOnly(room, b);
     if (room.phase === 'playing') endRound(room);
-    else if (room.phase === 'reveal') { if (room.round >= room.total) endGame(room); else startRound(room); }
+    else if (room.phase === 'reveal') { if (room.round >= room.total) endGame(room); else await startRound(room); }
     return {};
   },
   async lobby(b, room) {
-    hostOnly(room, b); clearTimeout(room.timer);
+    hostOnly(room, b); clearTimeout(room.timer); room.gen++;
     room.phase = 'lobby'; room.q = null; room.round = 0;
     for (const p of room.players.values()) { p.score = 0; p.streak = 0; }
     broadcast(room); return {};
@@ -454,7 +513,7 @@ const api = {
     removePlayer(room, b.pid); return {};
   },
   async close(b, room) {
-    hostOnly(room, b); clearTimeout(room.timer);
+    hostOnly(room, b); clearTimeout(room.timer); room.gen++;
     rooms.delete(room.code);
     for (const c of room.clients) { try { c.res.write('data: {"closed":true}\n\n'); c.res.end(); } catch {} }
     room.clients.clear(); return {};

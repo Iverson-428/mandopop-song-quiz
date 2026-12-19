@@ -185,3 +185,4 @@ h1.logo { font-size: clamp(32px, 6vw, 64px); margin: 0 0 6px; letter-spacing: 2p
 .lyric.next::after { content: "……」"; }
 .reveal .line { font-size: 24px; font-weight: 800; color: var(--ok); margin-bottom: 4px; }
 .opt .ot, .pbtn > span:last-child { word-break: break-word; }
+.plyric { white-space: pre-line; font-weight: 800; font-size: 17px; background: rgba(0,0,0,.25); border-radius: 12px; padding: 8px 12px; margin-top: 4px; }
