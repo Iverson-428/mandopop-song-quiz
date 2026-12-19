@@ -292,6 +292,7 @@ function pickNext(lines, chorus = false, avoid = null) {
 const TIERS = [h => h.classic, h => h.curated, h => h.rank < 10, h => h.rank < 20, h => h.rank < 30, () => true];
 const TIER_NAMES = ['超經典', '精選主打', '熱門前 10', '熱門前 20', '熱門前 30', '其他'];
 const lyricKey = h => h.artist + '|' + h.t;
+const noClue = new Set(); // 看歌詞猜歌挑不出線索的歌
 const noLine = new Set(); // 有歌詞、但挑不出好句子的歌（不用每次都再試）
 const lyricOk = h => lyricCache.get(lyricKey(h)) !== null && !noLine.has(lyricKey(h));
 function tierPool(room, av) {
@@ -304,20 +305,32 @@ function tierPool(room, av) {
   }
   return { pool: [], tier: 0 };
 }
+// 聽前奏猜歌名、看歌詞猜歌：大致也是超經典先出、慢慢往下，但不要跟接歌走一模一樣的路線——
+// 每題有 SOFT_MIX 的機率混入下一層（甚至下下層）的歌，所以會穿插幾首次經典的
+const SOFT_MIX = 0.35;
+function softTierPool(room, av, ok = () => true) {
+  for (let pass = 0; pass < 2; pass++) {
+    const layers = TIERS.map(f => av.hitPool.filter(h => f(h) && ok(h) && !room.used.has(h.u))).filter(l => l.length);
+    if (layers.length) {
+      let depth = 0;
+      while (depth + 1 < layers.length && depth < 2 && Math.random() < SOFT_MIX) depth++;
+      return layers[depth];
+    }
+    av.hitPool.forEach(h => room.used.delete(h.u)); // 全部出過了：從頭再來
+  }
+  return [];
+}
 // 隨機挑 8 首來試；這 8 首裡已經查到歌詞的先試，出題比較快（不能整個曲庫都偏向查過的歌，不然新房間會一直出同幾首）
 const tryOrder = pool => shuffle([...pool]).slice(0, 8).sort((a, b) => (lyricCache.get(lyricKey(b)) ? 1 : 0) - (lyricCache.get(lyricKey(a)) ? 1 : 0));
 
 async function lyricSource(room, av, mode) {
-  if (mode === 'lyrics') { // 看歌詞猜歌：所有熱門歌隨機出，全部出過一輪才重來
+  if (mode === 'lyrics') { // 看歌詞猜歌：大致照經典程度往下出（會穿插次經典的）
     for (let attempt = 0; attempt < 2; attempt++) {
-      let pool = av.hitPool.filter(h => lyricOk(h) && !room.used.has(h.u));
-      if (!pool.length || attempt === 1) {
-        av.hitPool.forEach(h => room.used.delete(h.u));
-        pool = av.hitPool.filter(h => lyricOk(h) && h.u !== room.lastLyric);
-      }
+      const pool = softTierPool(room, av, h => lyricOk(h) && !noClue.has(lyricKey(h)) && h.u !== room.lastLyric);
       for (const s of tryOrder(pool)) {
         const lines = await getLyrics(s.t, s.artist);
         const got = lines && pickLyric(lines, s.t);
+        if (lines && !got) noClue.add(lyricKey(s));
         if (got) { room.used.add(s.u); room.lastLyric = s.u; return { s, ...got }; }
       }
     }
@@ -346,7 +359,7 @@ function prewarm(room) {
   if (!lm.length) return;
   const m = pick(lm);
   const av = availability(room);
-  const base = m === 'lyrics' ? av.hitPool.filter(h => !room.used.has(h.u)) : tierPool(room, av).pool;
+  const base = m === 'lyrics' ? softTierPool(room, av, lyricOk) : tierPool(room, av).pool;
   const todo = shuffle(base.filter(h => !lyricCache.has(lyricKey(h)))).slice(0, 3);
   (async () => { for (const s of todo) await getLyrics(s.t, s.artist); })().catch(() => {});
 }
@@ -461,9 +474,7 @@ async function makeQuestion(room) {
   }
 
   if (mode === 'title') {
-    let pool = av.hitPool.filter(h => !room.used.has(h.u));
-    if (!pool.length) { av.hitPool.forEach(h => room.used.delete(h.u)); pool = av.hitPool; } // 全部出過一輪才重來
-    const ans = pick(pool); room.used.add(ans.u);
+    const ans = pick(softTierPool(room, av)); room.used.add(ans.u); // 大致照經典程度往下出（會穿插次經典的）
     return finalize(mode, null, ans.u, ans, titleOptions(av, ans, allHits), { label: clean(ans.t), sub: ans.artist });
   }
 
