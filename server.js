@@ -232,8 +232,9 @@ async function lyricSource(room, av, mode) {
 
 // 背景先查幾首的歌詞，下一題就不用等
 function prewarm(room) {
-  const m = room.settings.mode;
-  if (!['lyrics', 'next', 'mix'].includes(m)) return;
+  const lm = room.settings.modes.filter(x => x === 'lyrics' || x === 'next');
+  if (!lm.length) return;
+  const m = pick(lm);
   const av = availability(room);
   const todo = shuffle(lyricBase(av, m).filter(h => !room.used.has(h.u) && !lyricCache.has(h.artist + '|' + h.t))).slice(0, 3);
   (async () => { for (const s of todo) await getLyrics(s.t, s.artist); })().catch(() => {});
@@ -241,7 +242,8 @@ function prewarm(room) {
 
 // ---------------------------------------------------------------- 房間
 const rooms = new Map();
-const MODES = { title: '聽前奏猜歌名', artist: '聽聲音猜歌手', lyrics: '看歌詞猜歌', next: '看歌詞接下一句', mix: '綜合大亂鬥' };
+const MODES = { title: '聽前奏猜歌名', artist: '聽聲音猜歌手', lyrics: '看歌詞猜歌', next: '看歌詞接下一句' };
+const MODE_KEYS = Object.keys(MODES);
 const newCode = () => { let c; do { c = String(Math.floor(1000 + Math.random() * 9000)); } while (rooms.has(c)); return c; };
 const newId = () => crypto.randomBytes(8).toString('hex');
 const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
@@ -250,8 +252,8 @@ const pick = a => a[Math.floor(Math.random() * a.length)];
 function createRoom() {
   const room = {
     code: newCode(), hostId: null, players: new Map(), clients: new Set(), gen: 0,
-    phase: 'lobby', round: 0, q: null, timer: null, nextAt: 0, used: new Set(), emptySince: Date.now(),
-    settings: { mode: 'title', rounds: 10, duration: 20, artists: ARTISTS.filter(a => a.on).map(a => a.artist) },
+    phase: 'lobby', round: 0, q: null, timer: null, nextAt: 0, used: new Set(), bag: [], emptySince: Date.now(),
+    settings: { modes: ['title'], rounds: 10, duration: 20, artists: ARTISTS.filter(a => a.on).map(a => a.artist) },
   };
   rooms.set(room.code, room);
   return room;
@@ -274,25 +276,34 @@ function availability(room) {
   return { title: enough, artist: deepArtists.length >= 2, lyrics: enough, next: enough, hitPool, deepArtists, sel };
 }
 
-// 猜歌名的干擾選項：一部分挑同一位歌手的歌，讓題目更難
+// 猜歌名的干擾選項：要嘛四個都同一位歌手，要嘛四個都是不同歌手（不會出現三個一樣、一個不同）
 function titleOptions(av, ans, allHits) {
   const same = shuffle(av.hitPool.filter(h => h.artist === ans.artist && norm(h.t) !== norm(ans.t)));
-  const other = shuffle((av.hitPool.length >= 8 ? av.hitPool : allHits).filter(h => h.artist !== ans.artist));
-  const opts = [];
-  while (opts.length < 3 && (same.length || other.length)) {
-    const src = (Math.random() < 0.4 && same.length) || !other.length ? same : other;
-    const o = src.shift();
-    if (!opts.some(x => norm(x.t) === norm(o.t)) && norm(o.t) !== norm(ans.t)) opts.push(o);
+  const pick3 = list => {
+    const out = [];
+    for (const o of list) if (out.length < 3 && !out.some(x => norm(x.t) === norm(o.t))) out.push(o);
+    return out.length === 3 ? out : null;
+  };
+  let opts = Math.random() < 0.4 ? pick3(same) : null;
+  if (!opts) {
+    // 每位歌手只取一首，確保四個選項是四位不同歌手
+    const src = shuffle((new Set(av.hitPool.map(h => h.artist)).size >= 4 ? av.hitPool : allHits).filter(h => h.artist !== ans.artist && norm(h.t) !== norm(ans.t)));
+    const seen = new Set(), diff = [];
+    for (const o of src) if (!seen.has(o.artist) && diff.length < 3) { seen.add(o.artist); diff.push(o); }
+    opts = diff.length === 3 ? diff : (pick3(same) || diff);
   }
   return opts.map(o => ({ label: clean(o.t), sub: o.artist }));
 }
 
 async function makeQuestion(room) {
   const av = availability(room);
-  const modes = ['title', 'artist', 'lyrics', 'next'].filter(m => av[m]);
+  const chosen = room.settings.modes.filter(m => av[m]);
+  const modes = chosen.length ? chosen : MODE_KEYS.filter(m => av[m]); // 勾的玩法都出不了題時，改出其他玩法，不會卡死
   if (!modes.length) return null;
-  let mode = room.settings.mode;
-  if (mode === 'mix' || !av[mode]) mode = pick(modes); // 選的玩法出不了題時，改出其他玩法，不會卡死
+  // 勾了好幾種玩法時輪流出，每種出現的次數差不多
+  room.bag = room.bag.filter(m => modes.includes(m));
+  if (!room.bag.length) room.bag = shuffle([...modes]);
+  let mode = room.bag.shift();
   const allHits = allArtists().filter(a => ready(a.artist)).flatMap(a => ready(a.artist).hits.map(h => ({ ...h, artist: a.artist })));
 
   if (mode === 'lyrics' || mode === 'next') {
@@ -323,12 +334,12 @@ async function makeQuestion(room) {
   let pool = ready(n).deep.filter(t => !room.used.has(t.u));
   if (!pool.length) pool = ready(n).deep;
   const ans = pick(pool); room.used.add(ans.u);
-  // 干擾選項：先挑同性別的已勾選歌手，不夠再找其他歌手，避免一聽男女聲就猜到
+  // 干擾選項：只用同性別的歌手（女生歌就全是女歌手），先挑有勾選的，不夠再從全部同性別歌手補
   const g = (findArtist(n) || {}).g;
   const same = x => !g || !(findArtist(x) || {}).g || findArtist(x).g === g;
   const all = allArtists().map(a => a.artist).filter(x => x !== n);
   const others = [];
-  for (const list of [av.sel.filter(same), all.filter(same), av.sel, all])
+  for (const list of [av.sel.filter(same), all.filter(same)])
     for (const x of shuffle(list.filter(x => x !== n))) if (others.length < 3 && !others.includes(x)) others.push(x);
   return finalize(mode, null, ans.u, { ...ans, artist: n }, others.slice(0, 3).map(x => ({ label: x })), { label: n });
 }
@@ -405,7 +416,7 @@ function view(room, pid) {
   if (room.phase === 'lobby') {
     v.artists = artistList();
     const av = availability(room);
-    v.available = { title: av.title, artist: av.artist, lyrics: av.lyrics, next: av.next, mix: av.title || av.artist };
+    v.available = { title: av.title, artist: av.artist, lyrics: av.lyrics, next: av.next };
     v.songCount = av.sel.reduce((n, a) => n + ready(a).hits.length + ready(a).deep.length, 0);
   }
   if (q && room.phase !== 'lobby') {
@@ -465,7 +476,7 @@ const api = {
   async settings(b, room) {
     hostOnly(room, b); if (room.phase !== 'lobby') throw [400, '比賽進行中'];
     const s = b.settings || {}, cur = room.settings;
-    if (MODES[s.mode]) cur.mode = s.mode;
+    if (Array.isArray(s.modes)) { const m = MODE_KEYS.filter(k => s.modes.includes(k)); if (m.length) cur.modes = m; }
     if ([5, 10, 15, 20, 30].includes(+s.rounds)) cur.rounds = +s.rounds;
     if ([10, 15, 20, 30].includes(+s.duration)) cur.duration = +s.duration;
     if (Array.isArray(s.artists)) cur.artists = s.artists.filter(n => findArtist(n));
@@ -484,14 +495,11 @@ const api = {
   async start(b, room) {
     hostOnly(room, b);
     if (room.phase === 'playing' || room.phase === 'reveal') throw [400, '比賽已經開始了'];
-    const av = availability(room); const m = room.settings.mode;
-    if (m === 'title' && !av.title) throw [400, '勾選的歌手主打歌太少（至少要 4 首），請多勾幾位或等曲庫抓完'];
-    if (m === 'artist' && !av.artist) throw [400, '猜歌手至少要勾 2 位已抓好曲庫的歌手'];
-    if ((m === 'lyrics' || m === 'next') && !av.lyrics) throw [400, '勾選的歌手歌太少（至少要 4 首），請多勾幾位'];
-    if (m === 'mix' && !(av.title || av.artist)) throw [400, '目前沒有可出的題目'];
+    const av = availability(room); const ms = room.settings.modes;
+    if (!ms.some(m => av[m])) throw [400, ms.length === 1 && ms[0] === 'artist' ? '猜歌手至少要勾 2 位已抓好曲庫的歌手' : '勾選的歌手歌太少（至少要 4 首），請多勾幾位'];
     for (const p of room.players.values()) { p.score = 0; p.streak = 0; }
     room.total = room.settings.rounds;
-    room.round = 0; room.used.clear();
+    room.round = 0; room.used.clear(); room.bag = [];
     await startRound(room); return {};
   },
   async answer(b, room) {

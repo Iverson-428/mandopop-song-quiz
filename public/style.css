@@ -189,3 +189,9 @@ h1.logo { font-size: clamp(32px, 6vw, 64px); margin: 0 0 6px; letter-spacing: 2p
 .hbtns { display: flex; gap: 10px; align-items: center; flex-shrink: 0; }
 .btn.sm { padding: 10px 14px; font-size: 14px; opacity: .75; }
 .btn.sm:hover { opacity: 1; }
+/* 玩法改成可複選：右上角打勾 */
+.mode { position: relative; padding-right: 40px; }
+.mode .box { position: absolute; top: 12px; right: 12px; width: 22px; height: 22px; border-radius: 6px; border: 2px solid var(--muted); display: grid; place-items: center; font-size: 14px; font-weight: 900; }
+.mode .box::after { content: ""; }
+.mode.on .box { background: var(--gold); border-color: var(--gold); }
+.mode.on .box::after { content: "✓"; color: #3a2400; }

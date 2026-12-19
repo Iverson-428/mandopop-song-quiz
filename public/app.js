@@ -7,7 +7,6 @@ const MODE_DESC = {
   artist: ['🎤 聽聲音猜歌手', '播冷門歌，只靠聲音認人'],
   lyrics: ['📝 看歌詞猜歌', '看一段歌詞，猜是哪首歌'],
   next: ['🎙 看歌詞接下一句', '給前兩句，選出下一句'],
-  mix: ['🎲 綜合大亂鬥', '題型隨機出'],
 };
 const ASK = { title: '這首歌叫什麼？', artist: '這是誰在唱？', lyrics: '這句歌詞出自哪首歌？', next: '下一句是什麼？' };
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -390,7 +389,7 @@ function renderLobby() {
           <div class="players" id="plist"></div>
         </div>
         <div class="card" style="margin-top:18px">
-          <div class="section-title"><span>玩法</span></div>
+          <div class="section-title"><span>玩法 <span class="muted small">（可以勾好幾種混著玩）</span></span></div>
           <div class="modes" id="modes"></div>
           <div class="row" id="nums"></div>
           <div class="section-title"><span id="acount"></span>
@@ -421,7 +420,12 @@ function renderLobby() {
     $('lobby').onclick = e => {
       const b = e.target.closest('button'); if (!b || b.disabled) return;
       const s = S.settings;
-      if (b.dataset.mode) set({ mode: b.dataset.mode });
+      if (b.dataset.mode) {
+        const ms = new Set(s.modes); ms.has(b.dataset.mode) ? ms.delete(b.dataset.mode) : ms.add(b.dataset.mode);
+        if (!ms.size) return toast('至少要選一種玩法');
+        b.classList.toggle('on');
+        set({ modes: [...ms] });
+      }
       else if (b.dataset.rounds) set({ rounds: +b.dataset.rounds });
       else if (b.dataset.dur) set({ duration: +b.dataset.dur });
       else if (b.dataset.art) {
@@ -455,7 +459,7 @@ function updateLobby() {
     : '<span class="muted">等待玩家掃碼加入…</span>';
   $('modes').innerHTML = Object.keys(MODE_DESC).map(m => {
     const desc = MODE_DESC[m][1];
-    return `<button class="mode ${s.mode === m ? 'on' : ''}" data-mode="${m}" ${av[m] ? '' : 'disabled'}><b>${MODE_DESC[m][0]}</b><span>${desc}</span></button>`;
+    return `<button class="mode ${s.modes.includes(m) ? 'on' : ''}" data-mode="${m}" ${av[m] ? '' : 'disabled'}><span class="box"></span><b>${MODE_DESC[m][0]}</b><span>${desc}</span></button>`;
   }).join('');
   $('nums').innerHTML = `
     <div><div class="section-title">題數</div><div class="seg">${[5, 10, 15, 20, 30].map(n => `<button data-rounds="${n}" class="${s.rounds === n ? 'on' : ''}">${n}</button>`).join('')}</div></div>
@@ -467,10 +471,10 @@ function updateLobby() {
       <span><div class="nm">${esc(a.name)}</div>
       <div class="st">${a.ready ? `熱門 ${a.hits} · 冷門 ${a.deep}` : (a.loading ? '⏳ 抓取中…' : '⏳ 排隊中')}</div></span>
     </button>`).join('');
-  const modeOk = av[s.mode];
+  const modeOk = s.modes.some(m => av[m]);
   $('start').disabled = !players.length || !modeOk;
   $('starttip').textContent = !players.length ? '至少要有 1 位玩家加入'
-    : !modeOk ? (s.mode === 'artist' ? '聽聲音猜歌手至少要勾 2 位歌手' : '請多勾幾位歌手')
+    : !modeOk ? (s.modes.length === 1 && s.modes[0] === 'artist' ? '聽聲音猜歌手至少要勾 2 位歌手' : '請多勾幾位歌手')
     : '音樂只會從這台裝置播放，記得開喇叭 🔊';
 }
 
@@ -480,7 +484,7 @@ function renderPhone() {
   if (!me) { toast('你已被移出房間'); return leave(); }
   const rank = S.players.indexOf(me) + 1;
   const q = S.q;
-  const key = [S.phase, S.round, q ? q.myChoice : '', me.score, me.name, S.phase === 'lobby' ? online().length + S.settings.mode + S.settings.rounds : ''].join('|');
+  const key = [S.phase, S.round, q ? q.myChoice : '', me.score, me.name, S.phase === 'lobby' ? online().length + S.settings.modes.join() + S.settings.rounds : ''].join('|');
   if (key === viewKey) return;
   viewKey = key;
   const hdr = `<div class="hdr"><span>👤 ${esc(me.name)}</span><span class="sc">${me.score} 分${S.phase !== 'lobby' ? ` · 第 ${rank} 名` : ''}</span></div>`;
@@ -490,7 +494,7 @@ function renderPhone() {
       <div class="bigicon">🎧</div>
       <h2 style="margin:0">已加入房間 ${esc(S.code)}</h2>
       <div class="muted">看大螢幕，等主持人開始比賽<br>目前 ${online().length} 人</div>
-      <div class="muted small">玩法：${esc(MODE_DESC[S.settings.mode][0])} · ${S.settings.rounds} 題</div>
+      <div class="muted small">玩法：${S.settings.modes.map(m => esc(MODE_DESC[m][0])).join('、')} · ${S.settings.rounds} 題</div>
       <button class="btn ghost" id="lv" style="margin-top:20px">離開房間</button>
     </div></div>`;
     $('lv').onclick = async () => { if (await ask('確定離開這個房間？', '離開')) { await post('leave', {}, true).catch(() => {}); leave(); } };
