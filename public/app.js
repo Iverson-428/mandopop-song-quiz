@@ -89,6 +89,10 @@ document.addEventListener('pointerdown', unlockAudio);
 document.addEventListener('keydown', unlockAudio);
 
 let buzzPaused = false;
+// 搶答接歌：還沒人搶，片段就播完了 → 從頭再播，音樂不中斷
+audio.addEventListener('ended', () => {
+  if (S && S.phase === 'playing' && S.q && S.q.buzz && !S.q.buzz.current) { audio.currentTime = 0; audio.play().catch(() => {}); }
+});
 function syncAudio() {
   if (!sess || sess.role !== 'screen' || !S) return;
   const q = S.q;

@@ -520,6 +520,7 @@ async function startRound(room) {
   const lead = room.q.audio ? 3500 : 2500; // 留時間讓各裝置先載入音樂
   room.q.startAt = Date.now() + lead;
   room.q.endsAt = room.q.startAt + ((room.q.stopAt || 0) + room.settings.duration) * 1000;
+  if (room.q.mode === 'buzz') room.q.endsAt = room.q.startAt + Math.max(room.settings.duration, BUZZ_MIN) * 1000; // 搶答接歌：沒人搶之前整段歌都播得完
   room.q.dur = room.q.endsAt - room.q.startAt; // 接下一句：音樂停了才開始算時間
   for (const p of room.players.values()) { p.choice = null; p.answeredAt = 0; p.gain = 0; p.correct = false; }
   room.phase = 'playing';
@@ -805,7 +806,8 @@ function allAnswered(room) {
 const PREP_GAP = 3000;  // 搶到後先空 3 秒準備
 const PRESS_MS = 10000; // 之後 10 秒內要按「開始錄音」
 const SING_MAX = 25000; // 錄音後 25 秒手機還沒結果就交給主持人
-const RESUME_MIN = 8000; // 唱錯後繼續播歌，至少留 8 秒給別人搶
+const RESUME_MIN = 8000;
+const BUZZ_MIN = 30; // 搶答接歌每題至少 30 秒（試聽片段的長度） // 唱錯後繼續播歌，至少留 8 秒給別人搶
 function buzzWrong(room, auto, timeout = false) {
   const q = room.q, bz = q.buzz, id = bz.current;
   clearTimeout(room.prepTimer);
