@@ -20,6 +20,7 @@ const customArtists = []; // 主持人臨時加入的歌手
 const saveCache = () => fs.writeFile(CACHE_FILE, JSON.stringify(cache), () => {});
 
 // 每位歌手的熱門歌數量：至少 30 首；歌很多的歌手（周杰倫、蔡依林…）最多收到 60 首，但會留至少 15 首冷門歌給猜歌手
+const CUSTOM_V = 2; // 自己加的歌手的抓歌規則改過就加 1，舊的會重抓
 const HIT_MIN = 30, HIT_MAX = 60, DEEP_KEEP = 15;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const norm = s => String(s).toLowerCase()
@@ -61,11 +62,12 @@ async function buildArtist(entry) {
   if (!res) { entry.failed = true; console.log(`  ✗ ${entry.artist}：連不上 iTunes`); broadcastAll(); return; }
   entry.failed = false;
   // 自己加的歌手：輸入的名字和 iTunes 上的不一樣時（例如本名「黃麗玲」→「A-Lin」），改用搜尋結果裡最常出現的歌手名來比對
-  if (entry.custom && !res.some(r => aliasOk(entry, r.artistName || ''))) {
+  if (entry.custom) {
+    const own = res.filter(r => aliasOk(entry, r.artistName || '')).length;
     const count = new Map();
-    for (const r of res.slice(0, 50)) if (r.kind === 'song' && r.artistName && !/[&,＆、]/.test(r.artistName)) count.set(r.artistName, (count.get(r.artistName) || 0) + 1);
+    for (const r of res) if (r.kind === 'song' && r.artistName && !/[&,＆、]| x /i.test(r.artistName)) count.set(r.artistName, (count.get(r.artistName) || 0) + 1);
     const [name, n] = [...count].sort((a, b) => b[1] - a[1])[0] || [];
-    if (name && n >= 10) { entry.aliases.push(name); console.log(`  ${entry.artist} 在 iTunes 上叫「${name}」`); }
+    if (name && n >= 10 && n > own * 2 && !aliasOk(entry, name)) { entry.aliases.push(name); console.log(`  ${entry.artist} 在 iTunes 上叫「${name}」`); }
   }
   const byTitle = new Map();
   res.forEach((r, i) => {
@@ -112,7 +114,7 @@ async function buildArtist(entry) {
   if (era.length >= 8) deep = era;
   if (deep.length < 5) deep = tracks.filter(t => t.solo && t.r >= 10); // 歌太少的歌手：放寬
 
-  cache.artists[entry.artist] = { at: Date.now(), hits, deep, missing };
+  cache.artists[entry.artist] = { at: Date.now(), hits, deep, missing, ...(entry.custom ? { v: CUSTOM_V } : {}) };
   saveCache();
   console.log(`  ✓ ${entry.artist}：主打 ${hits.length}${missing.length ? `（找不到：${missing.join('、')}）` : ''}，冷門 ${deep.length}`);
   broadcastAll();
@@ -138,7 +140,7 @@ function addCustom(room, raw) {
   if (entry.custom && !room.custom.includes(entry.artist)) room.custom.push(entry.artist);
   if (!room.settings.artists.includes(entry.artist)) room.settings.artists.push(entry.artist);
   const c = ready(entry.artist);
-  if (!c || (!c.hits.length && !c.deep.length)) { delete cache.artists[entry.artist]; enqueue(entry); } // 沒抓到或查無歌，再加一次就重查
+  if (!c || (!c.hits.length && !c.deep.length) || (entry.custom && c.v !== CUSTOM_V)) { delete cache.artists[entry.artist]; enqueue(entry); } // 沒抓到或查無歌，再加一次就重查
   return entry.artist;
 }
 const findArtist = name => allArtists().find(a => a.artist === name);
@@ -376,7 +378,7 @@ const pick = a => a[Math.floor(Math.random() * a.length)];
 function createRoom() {
   const room = {
     code: newCode(), hostId: null, custom: [], players: new Map(), clients: new Set(), gen: 0,
-    phase: 'lobby', round: 0, q: null, timer: null, nextAt: 0, used: new Set(), usedLines: new Set(), lastLyric: null, bag: [], emptySince: Date.now(),
+    phase: 'lobby', round: 0, q: null, timer: null, nextAt: 0, used: new Set(), plays: new Map(), usedLines: new Set(), lastLyric: null, bag: [], emptySince: Date.now(),
     settings: { modes: ['title'], rounds: 10, duration: 20, artists: ARTISTS.filter(a => a.on).map(a => a.artist) },
   };
   rooms.set(room.code, room);
@@ -511,6 +513,10 @@ async function startRound(room) {
   if (!q) return endGame(room);
   room.round++;
   room.q = q;
+  if (q.audio && (q.mode === 'title' || q.mode === 'artist')) {
+    const n = room.plays.get(q.audio) || 0; room.plays.set(q.audio, n + 1);
+    q.seek = [0, 10, 5, 14][n % 4]; // 第 2 次出就從別的地方開始播
+  }
   const lead = room.q.audio ? 3500 : 2500; // 留時間讓各裝置先載入音樂
   room.q.startAt = Date.now() + lead;
   room.q.endsAt = room.q.startAt + ((room.q.stopAt || 0) + room.settings.duration) * 1000;
@@ -573,7 +579,7 @@ function view(room, pid) {
     v.songCount = av.sel.reduce((n, a) => n + ready(a).hits.length + ready(a).deep.length, 0);
   }
   if (q && room.phase !== 'lobby') {
-    v.q = { mode: q.mode, prompt: q.prompt, audio: q.audio, stopAt: q.stopAt || 0, options: q.options, startAt: q.startAt, endsAt: q.endsAt,
+    v.q = { mode: q.mode, prompt: q.prompt, audio: q.audio, seek: q.seek || 0, stopAt: q.stopAt || 0, options: q.options, startAt: q.startAt, endsAt: q.endsAt,
       myChoice: me ? me.choice : null, dur: q.dur };
     if (q.buzz) {
       const nm = id => (room.players.get(id) || {}).name || '';

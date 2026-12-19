@@ -111,9 +111,11 @@ function syncAudio() {
   if (S.phase === 'playing' && q.stopAt) stopTimer = setTimeout(() => audio.pause(), at + q.stopAt * 1000 - now());
   audio.pause(); audio.src = src; audio.volume = 1; audio.load();
   const go = () => audio.play().catch(() => showSoundTip());
-  const wait = at - now();
-  if (wait > 0) playTimer = setTimeout(go, wait);
-  else { if (at) audio.addEventListener('loadedmetadata', () => { audio.currentTime = Math.min(25, -wait / 1000); }, { once: true }); go(); }
+  const wait = at - now(), seek = q.seek || 0; // 重複出的歌從別的段落播
+  if (wait > 0) {
+    if (seek) audio.addEventListener('loadedmetadata', () => { audio.currentTime = seek; }, { once: true });
+    playTimer = setTimeout(go, wait);
+  } else { if (at) audio.addEventListener('loadedmetadata', () => { audio.currentTime = Math.min(27, seek - wait / 1000); }, { once: true }); go(); }
 }
 function showSoundTip() {
   if (document.querySelector('.soundtip')) return;
