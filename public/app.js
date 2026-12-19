@@ -75,6 +75,7 @@ async function busy(btn, text, fn) {
 }
 
 // ---------------------------------------------------------------- 音樂（只在大螢幕播放）
+const BUILD = '__BUILD__';
 const audio = new Audio();
 audio.preload = 'auto';
 let audioUnlocked = false, audioKey = '', playTimer = null, stopTimer = null;
@@ -142,6 +143,7 @@ function connect() {
     fails = 0;
     const st = JSON.parse(e.data);
     if (st.closed || st.kicked) { if (es) es.close(); toast(st.closed ? '主持人已經結束這個房間' : '你已被移出房間'); return leave(); }
+    if (st.build && BUILD !== '__' + 'BUILD__' && st.build !== BUILD) { es.close(); return location.reload(); } // 網站更新了：載入新版（房間和名字會保留）
     offset = st.serverNow - Date.now();
     S = st; render();
   };

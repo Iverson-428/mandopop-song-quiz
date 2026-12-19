@@ -16,6 +16,8 @@ const ARTISTS = require('./songs.js');
 // ---------------------------------------------------------------- 曲庫
 let cache = { artists: {} };
 try { cache = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8')); } catch {}
+// 網頁版本：更新上線後，開著舊網頁的手機會自動重新整理
+const BUILD = require('crypto').createHash('md5').update(fs.readFileSync(path.join(__dirname, 'public', 'app.js'))).digest('hex').slice(0, 8);
 const customArtists = []; // 主持人臨時加入的歌手
 const saveCache = () => fs.writeFile(CACHE_FILE, JSON.stringify(cache), () => {});
 
@@ -571,7 +573,7 @@ function view(room, pid) {
       answered: p.choice !== null, gain: showAns ? p.gain : 0, correct: showAns ? p.correct : false,
       choice: showAns ? p.choice : null }));
   const me = room.players.get(pid);
-  const v = { serverNow: Date.now(), code: room.code, you: pid, hostId: room.hostId, phase: room.phase,
+  const v = { serverNow: Date.now(), build: BUILD, code: room.code, you: pid, hostId: room.hostId, phase: room.phase,
     settings: room.phase === 'lobby' ? room.settings : { ...room.settings, rounds: room.total }, round: room.round, modes: MODES, players, nextAt: room.nextAt };
   if (room.phase === 'lobby') {
     v.artists = artistList(room);
@@ -875,7 +877,7 @@ const server = http.createServer(async (req, res) => {
     fs.readFile(file, (err, data) => {
       if (err) { res.writeHead(404); return res.end('Not found'); }
       res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
-      res.end(data);
+      res.end(file.endsWith('app.js') ? String(data).replace('__BUILD__', BUILD) : data);
     });
   } catch (e) {
     if (Array.isArray(e)) return json(res, e[0], { error: e[1] });
