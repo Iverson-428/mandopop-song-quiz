@@ -284,7 +284,7 @@ function availability(room) {
   const hitPool = sel.flatMap(n => ready(n).hits.map((h, rank) => ({ ...h, artist: n, rank })));
   const deepArtists = sel.filter(n => ready(n).deep.length);
   const enough = hitPool.length >= 4;
-  return { title: enough, artist: deepArtists.length >= 2, lyrics: enough, next: enough, hitPool, deepArtists, sel };
+  return { title: enough, artist: deepArtists.length >= 1 && sel.length >= 4, lyrics: enough, next: enough, hitPool, deepArtists, sel };
 }
 
 // 猜歌名的干擾選項：要嘛四個都同一位歌手，要嘛四個都是不同歌手（不會出現三個一樣、一個不同）
@@ -295,10 +295,12 @@ function titleOptions(av, ans, allHits) {
     for (const o of list) if (out.length < 3 && !out.some(x => norm(x.t) === norm(o.t))) out.push(o);
     return out.length === 3 ? out : null;
   };
-  let opts = Math.random() < 0.4 ? pick3(same) : null;
+  // 選項只用勾選的歌手：勾不到 4 位就湊不出四位不同歌手，一律出同一位歌手的歌
+  const manyArtists = new Set(av.hitPool.map(h => h.artist)).size >= 4;
+  let opts = !manyArtists || Math.random() < 0.4 ? pick3(same) : null;
   if (!opts) {
     // 每位歌手只取一首，確保四個選項是四位不同歌手
-    const src = shuffle((new Set(av.hitPool.map(h => h.artist)).size >= 4 ? av.hitPool : allHits).filter(h => h.artist !== ans.artist && norm(h.t) !== norm(ans.t)));
+    const src = shuffle(av.hitPool.filter(h => h.artist !== ans.artist && norm(h.t) !== norm(ans.t)));
     const seen = new Set(), diff = [];
     for (const o of src) if (!seen.has(o.artist) && diff.length < 3) { seen.add(o.artist); diff.push(o); }
     opts = diff.length === 3 ? diff : (pick3(same) || diff);
@@ -352,7 +354,8 @@ async function makeQuestion(room) {
   const same = x => !g || !(findArtist(x) || {}).g || findArtist(x).g === g;
   const all = allArtists().map(a => a.artist).filter(x => x !== n);
   const others = [];
-  for (const list of [av.sel.filter(same), all.filter(same)])
+  // 只用勾選的歌手：先挑同性別，勾選的同性別不夠 4 位才用其他勾選的歌手補
+  for (const list of [av.sel.filter(same), av.sel])
     for (const x of shuffle(list.filter(x => x !== n))) if (others.length < 3 && !others.includes(x)) others.push(x);
   return finalize(mode, null, ans.u, { ...ans, artist: n }, others.slice(0, 3).map(x => ({ label: x })), { label: n });
 }
@@ -510,7 +513,7 @@ const api = {
     hostOnly(room, b);
     if (room.phase === 'playing' || room.phase === 'reveal') throw [400, '比賽已經開始了'];
     const av = availability(room); const ms = room.settings.modes;
-    if (!ms.some(m => av[m])) throw [400, ms.length === 1 && ms[0] === 'artist' ? '猜歌手至少要勾 2 位已抓好曲庫的歌手' : '勾選的歌手歌太少（至少要 4 首），請多勾幾位'];
+    if (!ms.some(m => av[m])) throw [400, ms.length === 1 && ms[0] === 'artist' ? '聽聲音猜歌手至少要勾 4 位歌手（選項只會出現勾選的歌手）' : '勾選的歌手歌太少（至少要 4 首），請多勾幾位'];
     for (const p of room.players.values()) { p.score = 0; p.streak = 0; }
     room.total = room.settings.rounds;
     room.round = 0; room.bag = []; // 不清 used：同一個房間連玩好幾局也盡量不重複出題

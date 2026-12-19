@@ -474,7 +474,7 @@ function updateLobby() {
   const modeOk = s.modes.some(m => av[m]);
   $('start').disabled = !players.length || !modeOk;
   $('starttip').textContent = !players.length ? '至少要有 1 位玩家加入'
-    : !modeOk ? (s.modes.length === 1 && s.modes[0] === 'artist' ? '聽聲音猜歌手至少要勾 2 位歌手' : '請多勾幾位歌手')
+    : !modeOk ? (s.modes.length === 1 && s.modes[0] === 'artist' ? '聽聲音猜歌手至少要勾 4 位歌手' : '請多勾幾位歌手')
     : '音樂只會從這台裝置播放，記得開喇叭 🔊';
 }
 
