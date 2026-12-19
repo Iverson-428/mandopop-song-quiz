@@ -469,7 +469,7 @@ function updateLobby() {
     <button class="art ${sel.has(a.name) ? 'on' : ''}" data-art="${esc(a.name)}">
       <span class="box"></span>
       <span><div class="nm">${esc(a.name)}</div>
-      <div class="st">${a.ready ? `熱門 ${a.hits} · 冷門 ${a.deep}` : (a.loading ? '⏳ 抓取中…' : '⏳ 排隊中')}</div></span>
+      <div class="st">${a.none ? '查無歌手' : a.ready ? `熱門 ${a.hits} · 冷門 ${a.deep}` : a.failed ? '查詢失敗，再加一次可重試' : (a.loading ? '⏳ 抓取中…' : '⏳ 排隊中')}</div></span>
     </button>`).join('');
   const modeOk = s.modes.some(m => av[m]);
   $('start').disabled = !players.length || !modeOk;

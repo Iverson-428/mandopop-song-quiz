@@ -44,7 +44,7 @@ async function itunes(term, limit = 200) {
     await sleep(15000);
     lastCall = Date.now();
   }
-  return [];
+  return null; // 連不上（和「查得到但沒有歌」分開）
 }
 
 const aliasOk = (entry, name) => entry.aliases.some(a => name.toLowerCase().includes(a.toLowerCase()));
@@ -57,6 +57,15 @@ const toTrack = (r, rank) => ({
 async function buildArtist(entry) {
   console.log(`抓取 ${entry.artist} …`);
   const res = await itunes(entry.term || entry.artist);
+  if (!res) { entry.failed = true; console.log(`  ✗ ${entry.artist}：連不上 iTunes`); broadcastAll(); return; }
+  entry.failed = false;
+  // 自己加的歌手：輸入的名字和 iTunes 上的不一樣時（例如本名「黃麗玲」→「A-Lin」），改用搜尋結果裡最常出現的歌手名來比對
+  if (entry.custom && !res.some(r => aliasOk(entry, r.artistName || ''))) {
+    const count = new Map();
+    for (const r of res.slice(0, 50)) if (r.kind === 'song' && r.artistName && !/[&,＆、]/.test(r.artistName)) count.set(r.artistName, (count.get(r.artistName) || 0) + 1);
+    const [name, n] = [...count].sort((a, b) => b[1] - a[1])[0] || [];
+    if (name && n >= 10) { entry.aliases.push(name); console.log(`  ${entry.artist} 在 iTunes 上叫「${name}」`); }
+  }
   const byTitle = new Map();
   res.forEach((r, i) => {
     if (r.kind !== 'song' || !r.previewUrl || !aliasOk(entry, r.artistName || '') || BAD.test(r.trackName)) return;
@@ -78,7 +87,7 @@ async function buildArtist(entry) {
     const k = norm(title);
     let t = tracks.find(x => norm(x.t) === k) || tracks.find(x => norm(x.t).startsWith(k));
     if (!t) {
-      const more = await itunes(`${title} ${entry.artist}`, 15);
+      const more = (await itunes(`${title} ${entry.artist}`, 15)) || [];
       const r = more.find(r => r.kind === 'song' && r.previewUrl && aliasOk(entry, r.artistName || '')
         && !BAD.test(r.trackName) && norm(r.trackName).startsWith(k));
       if (r) t = toTrack(r, 999);
@@ -126,7 +135,8 @@ function artistList() {
   return allArtists().map(a => {
     const c = ready(a.artist);
     return { name: a.artist, on: !!a.on, custom: !!a.custom, ready: !!c,
-      loading: !c && queue.includes(a), hits: c ? c.hits.length : 0, deep: c ? c.deep.length : 0 };
+      loading: !c && queue.includes(a), failed: !c && !!a.failed && !queue.includes(a),
+      none: !!c && !c.hits.length && !c.deep.length, hits: c ? c.hits.length : 0, deep: c ? c.deep.length : 0 };
   });
 }
 
@@ -489,7 +499,8 @@ const api = {
     let entry = findArtist(name);
     if (!entry) { entry = { artist: name, aliases: [name], songs: [], custom: true }; customArtists.push(entry); }
     if (!room.settings.artists.includes(name)) room.settings.artists.push(name);
-    if (!ready(name)) enqueue(entry);
+    const c = ready(name);
+    if (!c || (!c.hits.length && !c.deep.length)) { delete cache.artists[name]; enqueue(entry); } // 沒抓到或查無歌，再加一次就重查
     broadcast(room); return {};
   },
   async start(b, room) {
