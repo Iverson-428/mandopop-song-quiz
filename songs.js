@@ -34,6 +34,7 @@ module.exports = [
   { on: false, g: 'f', artist: '戴佩妮', aliases: ['戴佩妮', 'Penny'], songs: ['你要的愛', '怎樣', '街角的祝福', '愛瘋了'] },
   { on: true,  g: 'm', artist: '李聖傑', aliases: ['李聖傑', 'Sam Lee'], songs: ['痴心絕對', '手放開', '你那麼愛她', '最近', '眼底星空'] },
   { on: true,  g: 'f', artist: '鄧紫棋', aliases: ['鄧紫棋', 'G.E.M'], songs: ['泡沫', '光年之外', '喜歡你', '倒數', '來自天堂的魔鬼', '句號', '多遠都要在一起', '你把我灌醉'] },
+  { on: false, g: 'f', artist: 'A-Lin', term: 'A-Lin', aliases: ['A-Lin', '黃麗玲'], songs: ['給我一個理由忘記', '失戀無罪', '有一種悲傷', '愛 請問怎麼走', '以前以後', '大大的擁抱', '摯友', '忘記擁抱'] },
   { on: false, g: 'f', artist: '王心凌', aliases: ['王心凌', 'Cyndi'], songs: ['愛你', '第一次愛的人', '睫毛彎彎', '彩虹的微笑', '大眠'] },
   { on: false, g: 'm', artist: '蕭敬騰', aliases: ['蕭敬騰', 'Jam Hsiao'], songs: ['王妃', '新不了情', '怎麼說我不愛你', '阿飛的小蝴蝶', '會痛的石頭'] },
   { on: false, g: 'm', artist: '林宥嘉', aliases: ['林宥嘉', 'Yoga Lin'], songs: ['說謊', '你是我的眼', '浪費', '想自由', '心酸'] },

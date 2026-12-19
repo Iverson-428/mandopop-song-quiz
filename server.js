@@ -129,11 +129,24 @@ function enqueue(entry) {
   })();
 }
 const allArtists = () => [...ARTISTS, ...customArtists];
+// 主持人加歌手：名字跟內建歌手一樣（含別名，例如輸入「黃麗玲」就是內建的 A-Lin）就直接勾那位
+function addCustom(room, raw) {
+  const name = String(raw || '').trim().slice(0, 20); if (!name) return null;
+  const low = name.toLowerCase();
+  let entry = findArtist(name) || allArtists().find(a => a.aliases.some(x => x.toLowerCase() === low));
+  if (!entry) { entry = { artist: name, aliases: [name], songs: [], custom: true }; customArtists.push(entry); }
+  if (entry.custom && !room.custom.includes(entry.artist)) room.custom.push(entry.artist);
+  if (!room.settings.artists.includes(entry.artist)) room.settings.artists.push(entry.artist);
+  const c = ready(entry.artist);
+  if (!c || (!c.hits.length && !c.deep.length)) { delete cache.artists[entry.artist]; enqueue(entry); } // 沒抓到或查無歌，再加一次就重查
+  return entry.artist;
+}
 const findArtist = name => allArtists().find(a => a.artist === name);
 const ready = name => cache.artists[name];
 
-function artistList() {
-  return allArtists().map(a => {
+// 每個房間只顯示內建歌手 + 這個房間主持人自己加的歌手
+function artistList(room) {
+  return [...ARTISTS, ...customArtists.filter(a => room.custom.includes(a.artist))].map(a => {
     const c = ready(a.artist);
     return { name: a.artist, on: !!a.on, custom: !!a.custom, ready: !!c,
       loading: !c && queue.includes(a), failed: !c && !!a.failed && !queue.includes(a),
@@ -262,7 +275,7 @@ const pick = a => a[Math.floor(Math.random() * a.length)];
 
 function createRoom() {
   const room = {
-    code: newCode(), hostId: null, players: new Map(), clients: new Set(), gen: 0,
+    code: newCode(), hostId: null, custom: [], players: new Map(), clients: new Set(), gen: 0,
     phase: 'lobby', round: 0, q: null, timer: null, nextAt: 0, used: new Set(), bag: [], emptySince: Date.now(),
     settings: { modes: ['title'], rounds: 10, duration: 20, artists: ARTISTS.filter(a => a.on).map(a => a.artist) },
   };
@@ -430,7 +443,7 @@ function view(room, pid) {
   const v = { serverNow: Date.now(), code: room.code, you: pid, hostId: room.hostId, phase: room.phase,
     settings: room.phase === 'lobby' ? room.settings : { ...room.settings, rounds: room.total }, round: room.round, modes: MODES, players, nextAt: room.nextAt };
   if (room.phase === 'lobby') {
-    v.artists = artistList();
+    v.artists = artistList(room);
     const av = availability(room);
     v.available = { title: av.title, artist: av.artist, lyrics: av.lyrics, next: av.next };
     v.songCount = av.sel.reduce((n, a) => n + ready(a).hits.length + ready(a).deep.length, 0);
@@ -475,6 +488,8 @@ function body(req) {
 const api = {
   async create(b) {
     const room = createRoom(); const p = addPlayer(room, '大螢幕', true);
+    // 主持人以前自己加過的歌手（記在大螢幕的瀏覽器裡），開新房間時自動帶進來
+    if (Array.isArray(b.custom)) for (const n of b.custom.slice(0, 30)) addCustom(room, n);
     return { code: room.code, pid: p.id };
   },
   async join(b) {
@@ -500,13 +515,14 @@ const api = {
   },
   async addArtist(b, room) {
     hostOnly(room, b);
-    const name = String(b.name || '').trim().slice(0, 20);
-    if (!name) throw [400, '請輸入歌手名稱'];
-    let entry = findArtist(name);
-    if (!entry) { entry = { artist: name, aliases: [name], songs: [], custom: true }; customArtists.push(entry); }
-    if (!room.settings.artists.includes(name)) room.settings.artists.push(name);
-    const c = ready(name);
-    if (!c || (!c.hits.length && !c.deep.length)) { delete cache.artists[name]; enqueue(entry); } // 沒抓到或查無歌，再加一次就重查
+    if (!String(b.name || '').trim()) throw [400, '請輸入歌手名稱'];
+    const name = addCustom(room, b.name);
+    broadcast(room); return { name };
+  },
+  async removeArtist(b, room) {
+    hostOnly(room, b);
+    room.custom = room.custom.filter(n => n !== b.name);
+    room.settings.artists = room.settings.artists.filter(n => n !== b.name);
     broadcast(room); return {};
   },
   async start(b, room) {

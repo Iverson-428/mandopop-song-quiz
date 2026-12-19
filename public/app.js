@@ -150,11 +150,19 @@ function leave() {
   history.replaceState(null, '', '/'); renderHome();
 }
 
+// 主持人自己加過的歌手記在這台大螢幕的瀏覽器裡，下次開房間自動帶入
+const myArtists = {
+  get: () => { try { return JSON.parse(localStorage.getItem('myArtists') || '[]'); } catch { return []; } },
+  set: list => localStorage.setItem('myArtists', JSON.stringify([...new Set(list)].slice(0, 30))),
+  add(n) { this.set([...this.get(), n]); },
+  remove(n) { this.set(this.get().filter(x => x !== n)); },
+};
+
 async function createScreen(btn) {
   unlockAudio();
   await busy(btn, '建立中…（伺服器剛睡醒可能要等一下）', async () => {
     sess = null;
-    const r = await post('create', {});
+    const r = await post('create', { custom: myArtists.get() });
     sess = { code: r.code, pid: r.pid, role: 'screen' }; saveSess();
     history.replaceState(null, '', '/');
     connect();
@@ -418,6 +426,12 @@ function renderLobby() {
 
     const set = st => post('settings', { settings: st }).catch(() => {});
     $('lobby').onclick = e => {
+      const rm = e.target.closest('[data-rmart]');
+      if (rm) {
+        const n = rm.dataset.rmart;
+        ask(`把「${n}」從歌手名單移除？以後開房間也不會再出現`, '移除').then(ok => { if (ok) { myArtists.remove(n); post('removeArtist', { name: n }).catch(() => {}); } });
+        return;
+      }
       const b = e.target.closest('button'); if (!b || b.disabled) return;
       const s = S.settings;
       if (b.dataset.mode) {
@@ -442,7 +456,13 @@ function renderLobby() {
     };
     const add = () => {
       const i = $('addart'); const n = i.value.trim(); if (!n) return;
-      post('addArtist', { name: n }).then(() => { i.value = ''; toast(`已加入「${n}」，正在抓歌…`); }).catch(() => {});
+      post('addArtist', { name: n }).then(res => {
+        i.value = '';
+        const real = res.name || n;
+        const builtIn = S.artists.some(a => a.name === real && !a.custom);
+        if (!builtIn) myArtists.add(real); // 內建歌手不用記
+        toast(builtIn ? `「${n}」本來就在名單裡（${real}），已幫你勾起來` : `已加入「${n}」，正在抓歌…以後開房間會自動帶入`);
+      }).catch(() => {});
     };
     $('addbtn').onclick = add;
     $('addart').onkeydown = e => { if (isEnter(e)) { e.preventDefault(); add(); } };
@@ -468,9 +488,11 @@ function updateLobby() {
   $('arts').innerHTML = S.artists.map(a => `
     <button class="art ${sel.has(a.name) ? 'on' : ''}" data-art="${esc(a.name)}">
       <span class="box"></span>
-      <span><div class="nm">${esc(a.name)}</div>
+      <span><div class="nm">${esc(a.name)}${a.custom ? ` <span class="rmart" data-rmart="${esc(a.name)}" title="從名單移除">✕</span>` : ''}</div>
       <div class="st">${a.none ? '查無歌手' : a.ready ? `熱門 ${a.hits} · 冷門 ${a.deep}` : a.failed ? '查詢失敗，再加一次可重試' : (a.loading ? '⏳ 抓取中…' : '⏳ 排隊中')}</div></span>
     </button>`).join('');
+  // 查無歌手的就不用記了，下次不會再帶進來
+  S.artists.filter(a => a.custom && a.none).forEach(a => myArtists.remove(a.name));
   const modeOk = s.modes.some(m => av[m]);
   $('start').disabled = !players.length || !modeOk;
   $('starttip').textContent = !players.length ? '至少要有 1 位玩家加入'

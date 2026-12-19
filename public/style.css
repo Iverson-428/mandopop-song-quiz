@@ -195,3 +195,5 @@ h1.logo { font-size: clamp(32px, 6vw, 64px); margin: 0 0 6px; letter-spacing: 2p
 .mode .box::after { content: ""; }
 .mode.on .box { background: var(--gold); border-color: var(--gold); }
 .mode.on .box::after { content: "✓"; color: #3a2400; }
+.rmart { display: inline-block; margin-left: 4px; padding: 0 6px; border-radius: 8px; font-size: 12px; color: var(--muted); cursor: pointer; }
+.rmart:hover { background: rgba(255,255,255,.15); color: #fff; }
