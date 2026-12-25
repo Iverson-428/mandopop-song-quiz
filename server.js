@@ -210,12 +210,13 @@ function cleanLines(text) {
     .filter(l => l && !CREDIT.test(l) && /[\u4e00-\u9fff]/.test(l));
 }
 
+const lyricRetry = new Map(); // 連不上歌詞庫的歌，什麼時候可以再試
 async function lrclib(params) {
   try {
     const r = await fetch('https://lrclib.net/api/search?' + new URLSearchParams(params), {
       headers: { 'User-Agent': 'mandopop-song-quiz (home party game)' }, signal: AbortSignal.timeout(6000) });
-    return r.ok ? await r.json() : [];
-  } catch { return []; }
+    return r.ok ? await r.json() : null;
+  } catch { return null; } // 連不上（和「查得到但沒有」分開）
 }
 
 async function getLyrics(title, artist) {
@@ -225,13 +226,15 @@ async function getLyrics(title, artist) {
   const entry = findArtist(artist) || {};
   const name = entry.term || artist;
   // 歌名要對得上，避免抓到同名不同歌
-  const match = res => res.find(x => {
+  let failed = false;
+  const match = res => { if (!res) { failed = true; return undefined; } return res.find(x => {
     const n = norm(toTW(x.trackName || ''));
     return x.plainLyrics && !x.instrumental && n && (n.startsWith(k) || k.startsWith(n));
-  });
+  }); };
   let hit = match(await lrclib({ track_name: t, artist_name: name }));
   if (!hit) hit = match(await lrclib({ track_name: toCN(t), artist_name: toCN(name) }));
   if (!hit) hit = match(await lrclib({ q: `${t} ${name}` }));
+  if (!hit && failed) { lyricRetry.set(key, Date.now() + 120000); return null; } // 歌詞庫連不上：2 分鐘後再試，不要當成沒有歌詞
   const lines = hit ? cleanLines(hit.plainLyrics) : null;
   const ok = lines && lines.length >= 8 ? lines : null;
   lyricCache.set(key, ok);
@@ -329,63 +332,108 @@ const TIER_NAMES = ['超經典', '精選主打', '熱門前 10', '熱門前 20',
 const lyricKey = h => h.artist + '|' + h.t;
 const noClue = new Set(); // 看歌詞猜歌挑不出線索的歌
 const noLine = new Set();
-const noSync = new Set(); // 分析過但挑不出題目的歌 // 有歌詞、但挑不出好句子的歌（不用每次都再試）
-const lyricOk = h => lyricCache.get(lyricKey(h)) !== null && !noLine.has(lyricKey(h));
-function tierPool(room, av) {
-  // 試聽片段分析過的歌優先（才播得出題目那段）；都出過了才出沒分析過的
-  const synced = av.hitPool.some(h => syncOf(h) && !noSync.has(lyricKey(h)) && lyricOk(h) && !room.used.has(h.u));
+const noSync = new Set(); // 分析過但挑不出題目的歌
+const lyricOk = h => lyricCache.get(lyricKey(h)) !== null && !noLine.has(lyricKey(h)) && !((lyricRetry.get(lyricKey(h)) || 0) > Date.now());
+const hasSync = h => !!syncOf(h) && !noSync.has(lyricKey(h));
+
+// 歌手平均出題：先挑這一局出題次數最少的歌手，再從他的歌裡挑，歌多的歌手不會比較常出現
+// 同次數時，先挑這個玩法出過最少次的，並避開上一題的歌手
+function fairArtists(room, mode, names) {
+  const least = (list, f) => { const m = Math.min(...list.map(f)); return list.filter(x => f(x) === m); };
+  let list = least([...new Set(names)], n => room.turns.get(n) || 0);
+  list = least(list, n => room.modeTurns.get(mode + '|' + n) || 0);
+  const other = list.filter(n => n !== room.lastArtist);
+  return new Set(other.length ? other : list);
+}
+function countTurn(room, mode, artist) {
+  room.turns.set(artist, (room.turns.get(artist) || 0) + 1);
+  room.modeTurns.set(mode + '|' + artist, (room.modeTurns.get(mode + '|' + artist) || 0) + 1);
+  room.lastArtist = artist;
+}
+// 新的一局重新算，但上一局比較常出的歌手排後面（題數比歌手少時，下一局先輪到還沒出過的）
+function resetTurns(room) {
+  const min = Math.min(...room.settings.artists.map(n => room.turns.get(n) || 0));
+  room.turns = new Map([...room.turns].filter(([, n]) => n > min).map(([a]) => [a, 1]));
+  room.modeTurns = new Map();
+}
+function tierPool(room, av, mode, skip = new Set()) {
   for (let pass = 0; pass < 2; pass++) {
-    for (let t = 0; t < TIERS.length; t++) {
-      const pool = av.hitPool.filter(h => TIERS[t](h) && lyricOk(h) && !room.used.has(h.u) && (!synced || (syncOf(h) && !noSync.has(lyricKey(h)))));
-      if (pool.length) return { pool, tier: t };
+    const left = av.hitPool.filter(h => (hasSync(h) || lyricOk(h)) && !room.used.has(h.u));
+    const open = left.filter(h => !skip.has(h.artist));
+    if (open.length) {
+      const fair = fairArtists(room, mode, open.map(h => h.artist));
+      const pool = [...fair].flatMap(n => {
+        const own = open.filter(h => h.artist === n), synced = own.filter(hasSync);
+        const from = synced.length ? synced : own; // 試聽片段分析過的歌優先（才播得出題目那段）
+        return from.filter(TIERS.find(f => from.some(f)));
+      });
+      return pool;
     }
+    if (left.length) return []; // 剩下的歌手這題都試過了
     av.hitPool.forEach(h => room.used.delete(h.u)); // 全部出過了：從頭再來
   }
-  return { pool: [], tier: 0 };
+  return [];
 }
 // 聽前奏猜歌名、看歌詞猜歌：大致也是超經典先出、慢慢往下，但不要跟接歌走一模一樣的路線——
 // 每題有 SOFT_MIX 的機率混入下一層（甚至下下層）的歌，所以會穿插幾首次經典的
 const SOFT_MIX = 0.35;
-function softTierPool(room, av, ok = () => true) {
+function softTierPool(room, av, mode, ok = () => true, skip = new Set()) {
   for (let pass = 0; pass < 2; pass++) {
-    const layers = TIERS.map(f => av.hitPool.filter(h => f(h) && ok(h) && !room.used.has(h.u))).filter(l => l.length);
-    if (layers.length) {
-      let depth = 0;
-      while (depth + 1 < layers.length && depth < 2 && Math.random() < SOFT_MIX) depth++;
-      return layers[depth];
+    const left = av.hitPool.filter(h => ok(h) && !room.used.has(h.u));
+    const open = left.filter(h => !skip.has(h.artist));
+    if (open.length) {
+      return [...fairArtists(room, mode, open.map(h => h.artist))].flatMap(n => {
+        const own = open.filter(h => h.artist === n);
+        const layers = TIERS.map(f => own.filter(f)).filter(l => l.length);
+        let depth = 0;
+        while (depth + 1 < layers.length && depth < 2 && Math.random() < SOFT_MIX) depth++;
+        return layers[depth];
+      });
     }
+    if (left.length) return [];
     av.hitPool.forEach(h => room.used.delete(h.u)); // 全部出過了：從頭再來
   }
   return [];
 }
 // 隨機挑 8 首來試；這 8 首裡已經查到歌詞的先試，出題比較快（不能整個曲庫都偏向查過的歌，不然新房間會一直出同幾首）
-const tryOrder = pool => shuffle([...pool]).slice(0, 8).sort((a, b) => (lyricCache.get(lyricKey(b)) ? 1 : 0) - (lyricCache.get(lyricKey(a)) ? 1 : 0));
+// 每位歌手先各挑一首，歌多的歌手不會佔掉大部分名額
+const tryOrder = pool => {
+  const one = new Map(); for (const h of shuffle([...pool])) if (!one.has(h.artist)) one.set(h.artist, h);
+  return shuffle([...one.values()]).slice(0, 8).sort((a, b) => (lyricCache.get(lyricKey(b)) ? 1 : 0) - (lyricCache.get(lyricKey(a)) ? 1 : 0));
+};
 
 async function lyricSource(room, av, mode) {
   if (mode === 'lyrics') { // 看歌詞猜歌：大致照經典程度往下出（會穿插次經典的）
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const pool = softTierPool(room, av, h => lyricOk(h) && !noClue.has(lyricKey(h)) && h.u !== room.lastLyric);
+    const tried = new Map(), skip = new Set(); // 同一位歌手試 2 首都不行就先換人
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const pool = softTierPool(room, av, mode, h => lyricOk(h) && !noClue.has(lyricKey(h)) && h.u !== room.lastLyric, skip);
+      if (!pool.length) return null;
       for (const s of tryOrder(pool)) {
         const lines = await getLyrics(s.t, s.artist);
         const got = lines && pickLyric(lines, s.t);
         if (lines && !got) noClue.add(lyricKey(s));
         if (got) { room.used.add(s.u); room.lastLyric = s.u; return { s, ...got }; }
+        tried.set(s.artist, (tried.get(s.artist) || 0) + 1); if (tried.get(s.artist) >= 2) skip.add(s.artist);
       }
     }
     return null;
   }
   // 接下一句、搶答接歌：從目前這一層挑；挑不到（沒歌詞、挑不出句子）會被排除，下一輪自然往下一層找
-  for (let attempt = 0; attempt < 4; attempt++) {
-    const { pool, tier } = tierPool(room, av);
+  const tried = new Map(), skip = new Set();
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const pool = tierPool(room, av, mode, skip);
     if (!pool.length) return null;
     for (const s of tryOrder(pool)) {
-      const lines = await getLyrics(s.t, s.artist);
+      tried.set(s.artist, (tried.get(s.artist) || 0) + 1); if (tried.get(s.artist) >= 3) skip.add(s.artist);
       const sync = syncOf(s);
-      if (sync && !noSync.has(lyricKey(s))) {
+      const usable = sync && !noSync.has(lyricKey(s));
+      // 分析過的歌本身就有歌詞，歌詞庫太慢就不等
+      const lines = usable ? await Promise.race([getLyrics(s.t, s.artist), sleep(2500).then(() => null)]) : await getLyrics(s.t, s.artist);
+      if (usable) {
         const got = syncQuestion(sync, lines, room.usedLines);
         if (got && (mode === 'buzz' || got.wrongOk)) {
           room.used.add(s.u); room.lastLyric = s.u; room.usedLines.add(norm(got.right));
-          return { s, tier, ...got };
+          return { s, ...got };
         }
         noSync.add(lyricKey(s)); continue; // 片段裡挑不出題目：先跳過，分析過的歌都出完了才用一般方式出
       }
@@ -394,7 +442,7 @@ async function lyricSource(room, av, mode) {
       if (!got) { noLine.add(lyricKey(s)); continue; }
       room.used.add(s.u); room.lastLyric = s.u;
       room.usedLines.add(norm(got.right));
-      return { s, tier, ...got };
+      return { s, ...got };
     }
   }
   return null;
@@ -406,7 +454,7 @@ function prewarm(room) {
   if (!lm.length) return;
   const m = pick(lm);
   const av = availability(room);
-  const base = m === 'lyrics' ? softTierPool(room, av, lyricOk) : tierPool(room, av).pool;
+  const base = m === 'lyrics' ? softTierPool(room, av, m, lyricOk) : tierPool(room, av, m);
   const todo = shuffle(base.filter(h => !lyricCache.has(lyricKey(h)))).slice(0, 3);
   (async () => { for (const s of todo) await getLyrics(s.t, s.artist); })().catch(() => {});
 }
@@ -423,7 +471,7 @@ const pick = a => a[Math.floor(Math.random() * a.length)];
 function createRoom() {
   const room = {
     code: newCode(), hostId: null, custom: [], players: new Map(), clients: new Set(), gen: 0,
-    phase: 'lobby', round: 0, q: null, timer: null, nextAt: 0, used: new Set(), plays: new Map(), usedLines: new Set(), lastLyric: null, bag: [], emptySince: Date.now(),
+    phase: 'lobby', round: 0, q: null, timer: null, nextAt: 0, used: new Set(), plays: new Map(), usedLines: new Set(), lastLyric: null, turns: new Map(), modeTurns: new Map(), lastArtist: null, bag: [], emptySince: Date.now(),
     settings: { modes: ['title'], rounds: 10, duration: 20, artists: ARTISTS.filter(a => a.on).map(a => a.artist) },
   };
   rooms.set(room.code, room);
@@ -525,7 +573,7 @@ async function makeQuestion(room) {
   }
 
   if (mode === 'title') {
-    const ans = pick(softTierPool(room, av)); room.used.add(ans.u); // 大致照經典程度往下出（會穿插次經典的）
+    const ans = pick(tryOrder(softTierPool(room, av, mode))); room.used.add(ans.u); // 大致照經典程度往下出（會穿插次經典的）
     return finalize(mode, null, ans.u, ans, titleOptions(av, ans, allHits), { label: clean(ans.t), sub: ans.artist });
   }
 
@@ -533,7 +581,7 @@ async function makeQuestion(room) {
   // 先挑還有沒出過的冷門歌的歌手；全部出完才重來
   let left = av.deepArtists.filter(x => ready(x).deep.some(t => !room.used.has(t.u)));
   if (!left.length) { av.deepArtists.forEach(x => ready(x).deep.forEach(t => room.used.delete(t.u))); left = av.deepArtists; }
-  const n = pick(left);
+  const n = pick([...fairArtists(room, mode, left)]);
   const pool = ready(n).deep.filter(t => !room.used.has(t.u));
   const ans = pick(pool); room.used.add(ans.u);
   // 干擾選項：只用同性別的歌手（女生歌就全是女歌手），先挑有勾選的，不夠再從全部同性別歌手補
@@ -561,7 +609,7 @@ async function startRound(room) {
   if (gen !== room.gen || !rooms.has(room.code)) return; // 等歌詞期間主持人回大廳或關房了
   if (!q) return endGame(room);
   room.round++;
-  room.q = q;
+  room.q = q; countTurn(room, q.mode, q.reveal.artist);
   if (q.audio && (q.mode === 'title' || q.mode === 'artist')) {
     const n = room.plays.get(q.audio) || 0; room.plays.set(q.audio, n + 1);
     q.seek = [0, 10, 5, 14][n % 4]; // 第 2 次出就從別的地方開始播
@@ -720,7 +768,7 @@ const api = {
     if (!ms.some(m => av[m])) throw [400, ms.length === 1 && ms[0] === 'artist' ? '聽聲音猜歌手要勾至少 4 位同性別的歌手（例如 4 位女歌手），選項只會出現勾選、同性別的歌手' : '勾選的歌手歌太少（至少要 4 首），請多勾幾位'];
     for (const p of room.players.values()) { p.score = 0; p.streak = 0; }
     room.total = room.settings.rounds;
-    room.round = 0; room.bag = []; // 不清 used：同一個房間連玩好幾局也盡量不重複出題
+    room.round = 0; room.bag = []; resetTurns(room); // 不清 used：同一個房間連玩好幾局也盡量不重複出題
     await startRound(room); return {};
   },
   async answer(b, room) {
