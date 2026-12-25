@@ -336,12 +336,12 @@ const noSync = new Set(); // 分析過但挑不出題目的歌
 const lyricOk = h => lyricCache.get(lyricKey(h)) !== null && !noLine.has(lyricKey(h)) && !((lyricRetry.get(lyricKey(h)) || 0) > Date.now());
 const hasSync = h => !!syncOf(h) && !noSync.has(lyricKey(h));
 
-// 歌手平均出題：先挑這一局出題次數最少的歌手，再從他的歌裡挑，歌多的歌手不會比較常出現
-// 同次數時，先挑這個玩法出過最少次的，並避開上一題的歌手
+// 歌手平均出題：每個玩法各自平均，先挑這一局這個玩法出過最少次的歌手，再從他的歌裡挑，歌多的歌手不會比較常出現
+// 同次數時，先挑整局（所有玩法加總）出過最少次的，並避開上一題的歌手
 function fairArtists(room, mode, names) {
   const least = (list, f) => { const m = Math.min(...list.map(f)); return list.filter(x => f(x) === m); };
-  let list = least([...new Set(names)], n => room.turns.get(n) || 0);
-  list = least(list, n => room.modeTurns.get(mode + '|' + n) || 0);
+  let list = least([...new Set(names)], n => room.modeTurns.get(mode + '|' + n) || 0);
+  list = least(list, n => room.turns.get(n) || 0);
   const other = list.filter(n => n !== room.lastArtist);
   return new Set(other.length ? other : list);
 }
@@ -404,8 +404,8 @@ const tryOrder = pool => {
 
 async function lyricSource(room, av, mode) {
   if (mode === 'lyrics') { // 看歌詞猜歌：大致照經典程度往下出（會穿插次經典的）
-    const tried = new Map(), skip = new Set(); // 同一位歌手試 2 首都不行就先換人
-    for (let attempt = 0; attempt < 6; attempt++) {
+    const tried = new Map(), skip = new Set(); // 同一位歌手試 6 首都不行才換人（連不上歌詞庫的話 2 首就換，免得等太久）
+    for (let attempt = 0; attempt < 14; attempt++) {
       const pool = softTierPool(room, av, mode, h => lyricOk(h) && !noClue.has(lyricKey(h)) && h.u !== room.lastLyric, skip);
       if (!pool.length) return null;
       for (const s of tryOrder(pool)) {
@@ -413,7 +413,7 @@ async function lyricSource(room, av, mode) {
         const got = lines && pickLyric(lines, s.t);
         if (lines && !got) noClue.add(lyricKey(s));
         if (got) { room.used.add(s.u); room.lastLyric = s.u; return { s, ...got }; }
-        tried.set(s.artist, (tried.get(s.artist) || 0) + 1); if (tried.get(s.artist) >= 2) skip.add(s.artist);
+        tried.set(s.artist, (tried.get(s.artist) || 0) + (lyricRetry.has(lyricKey(s)) ? 3 : 1)); if (tried.get(s.artist) >= 6) skip.add(s.artist);
       }
     }
     return null;
